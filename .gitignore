@@ -1,9 +1,11 @@
 __pycache__/
 *.py[cod]
+.pytest_cache/
 artifacts/
-logs/
 model/
-.cache/
 *.pth
 *.pt
 *.npz
+*.npy
+*.bin
+*.log

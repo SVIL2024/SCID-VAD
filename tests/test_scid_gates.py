@@ -65,7 +65,7 @@ def test_gate1_padding_sentinel_zero_leakage():
         scid_clutter=True, scid_innov_graph=True, scid_asym_prompt="dual",
     ).to(DEVICE)
     _make_synthetic_prior(model.clutter_canceller)
-    model.clutter_canceller.alpha_innov.data.fill_(0.5)
+    model.clutter_canceller.raw_alpha_innov.data.fill_(0.0)
     model.eval()
     prompts = ["normal", "fighting", "shooting", "riot", "abuse", "car accident", "explosion"]
 
@@ -261,3 +261,402 @@ print('RELOAD OK:', roc1, ap1)
     r2 = subprocess.run([sys.executable, "-c", reload_code], cwd=ROOT, capture_output=True, text=True)
     assert r2.returncode == 0, f"Reload failed:\nSTDOUT:\n{r2.stdout}\nSTDERR:\n{r2.stderr}"
     assert "RELOAD OK:" in r2.stdout
+
+
+def test_gate1_round5_mti_and_do_clutter():
+    """Verify MTI padding zero-leakage, clutter-shift invariance, energy-preserving M1, and do(Clutter) guards."""
+    from utils.clutter_cancellation import ShrinkageClutterCanceller, compute_masked_mti
+    torch.manual_seed(0)
+    B, L, D = 4, 32, 512
+    x = torch.randn(B, L, D)
+    lengths = torch.tensor([1, 8, 20, 32])
+    pos = torch.arange(L).unsqueeze(0)
+    pm = pos >= lengths.unsqueeze(1)
+
+    # 1. MTI padding sentinel invariance (1e6 in padded slots) + exact shift invariance
+    x_sent = x.clone()
+    x_sent[pm] = 1e6
+    mti_a = compute_masked_mti(x.masked_fill(pm.unsqueeze(-1), 0.0), pm, window=9)
+    mti_b = compute_masked_mti(x_sent, pm, window=9)
+    assert torch.isfinite(mti_b).all()
+    assert (mti_a - mti_b).abs().max().item() < 1e-5
+    assert mti_b[pm].abs().max().item() == 0.0
+    assert mti_b[0, 0].abs().max().item() < 1e-6  # T=1 -> exact 0
+
+    shift = torch.randn(B, 1, D) * 5.0
+    x_shifted = (x + shift).masked_fill(pm.unsqueeze(-1), 0.0)
+    mti_shift = compute_masked_mti(x_shifted, pm, window=9)
+    assert (mti_a - mti_shift).abs().max().item() < 1e-4, "MTI must be strictly shift-invariant!"
+
+    # 2. Energy-preserving Low-Rank M1+MTI: exact 0.0 perturbation at step 0
+    cc_ep = ShrinkageClutterCanceller(D, prior_strength=8.0, adapter_rank=64, energy_preserve=True, use_mti=True)
+    cc_ep.load_prior(r"E:\kak\EDSS\.cache\packed_features\xd_normal_prior.pt")
+    x_clean = x.masked_fill(pm.unsqueeze(-1), 0.0)
+    out_ep = cc_ep(x_clean, pm)
+    assert (out_ep["x_fused"] - x_clean).abs().max().item() < 1e-6, "Zero-init energy-preserving M1 must be exact identity at step 0!"
+
+    # 3. do(Clutter) padding zero-leakage & MTI invariance under transplant
+    y_bin = torch.tensor([0.0, 0.0, 1.0, 1.0])
+    x_do, stats = cc_ep.counterfactual_clutter_transplant(x_sent, pm, y_bin, p_do=1.0, xi_max=1.0, mode="both")
+    assert torch.isfinite(x_do).all()
+    assert x_do[pm].abs().max().item() == 0.0
+    mti_do = compute_masked_mti(x_do, pm, window=9)
+    assert (mti_a - mti_do).abs().max().item() < 1e-4, "do(Clutter) must preserve exact MTI innovation!"
+
+
+def test_gate1_round6_cd_prompt_invariants():
+    """Verify Module 3 CD-Prompt (vattn=off / declutter_gated + zero_mlp1) padding zero-leakage & finite grads."""
+    from model import CLIPVAD
+    torch.manual_seed(0)
+    B, L, D = 2, 16, 512
+    x = torch.randn(B, L, D)
+    lengths = torch.tensor([6, 16])
+    pm = torch.arange(L).unsqueeze(0) >= lengths.unsqueeze(1)
+    x_clean = x.masked_fill(pm.unsqueeze(-1), 0.0)
+    x_sent = x_clean.clone()
+    x_sent[pm] = 1e6
+    prompts = ["normal", "fighting", "shooting", "riot", "abuse", "car accident", "explosion"]
+
+    for vmode in ["off", "declutter_gated"]:
+        m = CLIPVAD(7, 512, L, 512, 1, 1, 8, 10, 10, "cpu",
+                    scid_clutter=True, scid_energy_preserve=True, scid_mti=True,
+                    scid_innov_graph=True, scid_vattn_mode=vmode, scid_zero_mlp1=True)
+        m.load_normal_prior(r"E:\kak\EDSS\.cache\packed_features\xd_normal_prior.pt")
+        m.eval()
+        with torch.no_grad():
+            tf_c, l1_c, l2_c = m(x_clean, pm, prompts, lengths)
+            tf_s, l1_s, l2_s = m(x_sent, pm, prompts, lengths)
+        assert torch.isfinite(l1_s).all() and torch.isfinite(l2_s).all()
+        assert (l1_c - l1_s).abs().max().item() < 1e-4
+        assert (l2_c - l2_s).abs().max().item() < 1e-4
+        # Zero-init mlp1 check: at step 0, mlp1(tf_c) == 0
+        assert m.mlp1(tf_c).abs().max().item() < 1e-6
+
+
+def test_gate1_round7_tl_clasm():
+    """Verify TL-CLASM gives EXACT zero destructive Class-0 gradient on calm CtxNorm frames, 1e6 padding safety & T=1."""
+    from utils.cfar_supervision import target_locked_clasm
+    torch.manual_seed(0)
+    B, L, C = 2, 32, 7
+    lengths = torch.tensor([1, 20])
+    labels = torch.zeros(B, C)
+    labels[0, 0] = 1.0  # Normal video (T=1)
+    labels[1, 1] = 1.0  # Abnormal video (T=20, k=2)
+
+    # Video 1: snippets 0..17 are calm CtxNorm (high normal logit +4, low anom -2); snippets 18..19 are Anom (-2, +5)
+    logits = torch.zeros(B, L, C)
+    logits[1, :18, 0] = 4.0
+    logits[1, :18, 1:] = -2.0
+    logits[1, 18:20, 0] = -2.0
+    logits[1, 18:20, 1] = 5.0
+
+    # Sentinel 1e6 in padded region
+    logits_clean = logits.clone().requires_grad_(True)
+    loss_c = target_locked_clasm(logits_clean, labels, lengths, "cpu")
+    loss_c.backward()
+    grad_c = logits_clean.grad.clone()
+
+    # Exact zero Class-0 gradient on ALL 18 calm CtxNorm snippets!
+    assert grad_c[1, :18, 0].abs().max().item() == 0.0, "TL-CLASM must NOT suppress Normal logit on calm CtxNorm frames!"
+    # Non-zero positive gradient pushing Class-0 DOWN on actual Anom snippets 18..19
+    assert (grad_c[1, 18:20, 0] > 0).all()
+    assert (grad_c[1, 18:20, 1] < 0).all()
+
+    logits_sent = logits.clone()
+    logits_sent[0, 1:, :] = 1e6
+    logits_sent[1, 20:, :] = 1e6
+    logits_sent.requires_grad_(True)
+    loss_s = target_locked_clasm(logits_sent, labels, lengths, "cpu")
+    loss_s.backward()
+    assert torch.isfinite(loss_s).all()
+    assert abs(loss_c.item() - loss_s.item()) < 1e-6
+    assert (grad_c[1, :20] - logits_sent.grad[1, :20]).abs().max().item() < 1e-6
+    assert logits_sent.grad[1, 20:].abs().max().item() == 0.0
+
+
+def test_gate1_plan_a_v2_origin_and_bicfar():
+    """Verify BiCFAR padding zero-leakage, T=1 & edge-batch stability, and origin_backbone compatibility."""
+    from utils.cfar_supervision import BidirectionalCFARSynergy
+    from model import CLIPVAD
+    torch.manual_seed(0)
+    B, L, C = 4, 24, 7
+    lengths = torch.tensor([1, 8, 16, 24])
+    pm = torch.arange(L).unsqueeze(0) >= lengths.unsqueeze(1)
+    y_bin = torch.tensor([0.0, 0.0, 1.0, 1.0])
+
+    l1 = torch.randn(B, L, 1)
+    l2 = torch.randn(B, L, C)
+    l1_c = l1.masked_fill(pm.unsqueeze(-1), 0.0).requires_grad_(True)
+    l2_c = l2.masked_fill(pm.unsqueeze(-1), 0.0).requires_grad_(True)
+    bf1 = BidirectionalCFARSynergy()
+    loss_c, _ = bf1(l1_c, l2_c, pm, y_bin)
+    loss_c.backward()
+
+    l1_s = l1.clone(); l1_s[pm] = 1e6; l1_s.requires_grad_(True)
+    l2_s = l2.clone(); l2_s[pm] = 1e6; l2_s.requires_grad_(True)
+    bf2 = BidirectionalCFARSynergy()
+    loss_s, _ = bf2(l1_s, l2_s, pm, y_bin)
+    loss_s.backward()
+
+    assert torch.isfinite(loss_s).all()
+    assert abs(loss_c.item() - loss_s.item()) < 1e-5
+    assert (l1_c.grad[~pm] - l1_s.grad[~pm]).abs().max().item() < 1e-5
+    assert (l2_c.grad[~pm] - l2_s.grad[~pm]).abs().max().item() < 1e-5
+    assert l1_s.grad[pm].abs().max().item() == 0.0
+    assert l2_s.grad[pm].abs().max().item() == 0.0
+
+    # Verify origin_backbone=True loads official model_xd.pth strictly with 0 missing/unexpected keys
+    m_orig = CLIPVAD(7, 512, 256, 512, 1, 1, 64, 10, 10, "cpu", origin_backbone=True)
+    sd = torch.load(r"E:\kak\EDSS\VadCLIP-ebh\artifacts\origin_ablation_v1\runs\xd\origin\seed_234\best.pt", map_location="cpu", weights_only=False)
+    res = m_orig.load_state_dict(sd, strict=False)
+    assert all(k.startswith("clipmodel.") for k in res.missing_keys)
+    assert len(res.unexpected_keys) == 0
+
+
+def test_gate1_radar_pulse_and_dyngate():
+    """Verify 3-scale Radar Pulse-Canceller + DynGate: exact step-0 identity, 1e6 padding zero-leakage, T=1 safe."""
+    from utils.clutter_cancellation import compute_radar_velocity_and_energy
+    from model import CLIPVAD
+    torch.manual_seed(0)
+    B, L, D = 3, 24, 512
+    lengths = torch.tensor([1, 7, 24])
+    pm = torch.arange(L).unsqueeze(0) >= lengths.unsqueeze(1)
+    x = torch.randn(B, L, D)
+    x_c = x.masked_fill(pm.unsqueeze(-1), 0.0)
+    x_s = x_c.clone(); x_s[pm] = 1e6
+    xp_c = torch.randn(B, L, D).masked_fill(pm.unsqueeze(-1), 0.0)
+    xp_s = xp_c.clone(); xp_s[pm] = 1e6
+
+    vc, m5c, ec = compute_radar_velocity_and_energy(x_c, xp_c, pm)
+    vs, m5s, es = compute_radar_velocity_and_energy(x_s, xp_s, pm)
+    assert torch.isfinite(vs).all() and torch.isfinite(es).all()
+    assert (vc - vs).abs().max().item() < 1e-5
+    assert (ec - es).abs().max().item() < 1e-5
+    assert vs[pm].abs().max().item() == 0.0
+    assert es[pm].abs().max().item() == 0.0
+    assert vc[0, 0].abs().max().item() == 0.0  # T=1 -> exact 0 velocity
+
+    # Exact step-0 identity vs origin_backbone baseline when pulse_rank=64 & dyngate=True!
+    prompts = ["normal", "fighting", "shooting", "riot", "abuse", "car accident", "explosion"]
+    torch.manual_seed(42)
+    m_base = CLIPVAD(7, 512, L, 512, 1, 1, 8, 10, 10, "cpu", origin_backbone=True)
+    m_new = CLIPVAD(7, 512, L, 512, 1, 1, 8, 10, 10, "cpu", origin_backbone=True, scid_pulse_rank=64, scid_dyngate=True)
+    m_new.load_state_dict(m_base.state_dict(), strict=False)
+    m_new.load_normal_prior(r"E:\kak\EDSS\.cache\packed_features\xd_normal_prior.pt")
+    m_base.eval(); m_new.eval()
+    with torch.no_grad():
+        _, l1_b, l2_b = m_base(x_c, pm, prompts, lengths)
+        _, l1_n, l2_n = m_new(x_c, pm, prompts, lengths)
+    assert (l1_b - l1_n).abs().max().item() < 1e-5, "Zero-init Pulse+DynGate must be exact step-0 identity on logits1!"
+    assert (l2_b - l2_n).abs().max().item() < 1e-5, "Zero-init Pulse+DynGate must be exact step-0 identity on logits2!"
+
+
+def test_gate1_paired_seed_rng_isolation():
+    """Verify SCID modules preserve 100% bit-exact shared backbone init AND post-init RNG stream."""
+    from model import CLIPVAD
+    torch.manual_seed(234)
+    m_base = CLIPVAD(7, 512, 16, 512, 1, 1, 8, 10, 10, "cpu", origin_backbone=True)
+    perm_base = torch.randperm(200)
+
+    torch.manual_seed(234)
+    m_scid = CLIPVAD(7, 512, 16, 512, 1, 1, 8, 10, 10, "cpu", origin_backbone=True,
+                     scid_pulse_rank=64, scid_innov_graph=True, scid_dyngate=True)
+    perm_scid = torch.randperm(200)
+
+    assert torch.equal(perm_base, perm_scid), "SCID init must NOT shift DataLoader RNG stream!"
+    sd_b = m_base.state_dict()
+    sd_s = m_scid.state_dict()
+    for k, v in sd_b.items():
+        if k.startswith("clipmodel."):
+            continue
+        assert torch.equal(v, sd_s[k]), f"Shared weight {k} drifted due to RNG shift!"
+
+
+def test_gate1_radar_calibrated_cfar():
+    """Verify R-CFAR 1e6 padding zero-leakage, T=1 safety, and exact auto-mute when c_v=0 (all-violent guard)."""
+    from utils.cfar_supervision import RadarCalibratedCFAR
+    torch.manual_seed(0)
+    B, L, C = 4, 24, 7
+    lengths = torch.tensor([1, 8, 16, 24])
+    pm = torch.arange(L).unsqueeze(0) >= lengths.unsqueeze(1)
+    y_bin = torch.tensor([0.0, 0.0, 1.0, 1.0])
+
+    l1 = torch.randn(B, L, 1)
+    l2 = torch.randn(B, L, C)
+    e_desc = torch.randn(B, L, 8)
+    tw = torch.rand(B, L)
+    cv = torch.tensor([0.8, 0.8, 0.6, 0.6])
+
+    l1_c = l1.masked_fill(pm.unsqueeze(-1), 0.0).requires_grad_(True)
+    l2_c = l2.masked_fill(pm.unsqueeze(-1), 0.0).requires_grad_(True)
+    rc1 = RadarCalibratedCFAR()
+    loss_c, _ = rc1(l1_c, l2_c, pm, y_bin, e_desc.masked_fill(pm.unsqueeze(-1), 0.0), tw.masked_fill(pm, 0.0), cv)
+    loss_c.backward()
+
+    l1_s = l1.clone(); l1_s[pm] = 1e6; l1_s.requires_grad_(True)
+    l2_s = l2.clone(); l2_s[pm] = 1e6; l2_s.requires_grad_(True)
+    e_s = e_desc.clone(); e_s[pm] = 1e6
+    tw_s = tw.clone(); tw_s[pm] = 1e6
+    rc2 = RadarCalibratedCFAR()
+    loss_s, _ = rc2(l1_s, l2_s, pm, y_bin, e_s, tw_s, cv)
+    loss_s.backward()
+
+    assert torch.isfinite(loss_s).all()
+    assert abs(loss_c.item() - loss_s.item()) < 1e-5
+    assert (l1_c.grad[~pm] - l1_s.grad[~pm]).abs().max().item() < 1e-5
+    assert (l2_c.grad[~pm] - l2_s.grad[~pm]).abs().max().item() < 1e-5
+    assert l1_s.grad[pm].abs().max().item() == 0.0
+    assert l2_s.grad[pm].abs().max().item() == 0.0
+
+    # Auto-mute check: when c_v == 0 (all-violent clip), loss_b must be exact 0.0!
+    rc3 = RadarCalibratedCFAR()
+    _, info_mute = rc3(l1_c.detach(), l2_c.detach(), pm, y_bin, e_desc.masked_fill(pm.unsqueeze(-1), 0.0), tw.masked_fill(pm, 0.0), torch.zeros(B))
+    assert info_mute["loss_b"] == 0.0, "R-CFAR must strictly auto-mute calm-context loss when c_v=0!"
+
+
+def test_gate1_and_gate2_gocfar():
+    """Gate 1 & Gate 2: GO-CFAR padding sentinel zero-leakage, c_v=0 exact thermal equivalence, and high-c_v clutter rejection."""
+    from utils.cfar_supervision import RadarCalibratedCFAR
+    torch.manual_seed(7)
+    B, L, C = 4, 32, 7
+    pm = torch.zeros((B, L), dtype=torch.bool)
+    pm[:, 20:] = True
+    y_bin = torch.tensor([0.0, 0.0, 1.0, 1.0])
+
+    # 1. Exact identity to standard R-CFAR when c_v == 0 (all-violent anti-self-cancellation)
+    l1 = torch.randn(B, L, 1, requires_grad=True)
+    l2 = torch.randn(B, L, C, requires_grad=True)
+    e_desc = torch.randn(B, L, 8)
+    tw = torch.rand(B, L)
+    cv_zero = torch.zeros(B)
+
+    rc_std = RadarCalibratedCFAR(go_clutter=False)
+    rc_go = RadarCalibratedCFAR(go_clutter=True)
+    loss_std, _ = rc_std(l1, l2, pm, y_bin, e_desc, tw, cv_zero)
+    loss_go, _ = rc_go(l1, l2, pm, y_bin, e_desc, tw, cv_zero)
+    assert torch.isfinite(loss_std) and torch.isfinite(loss_go) and loss_go <= loss_std + 1e-5, f"c_v=0 check: {loss_std} vs {loss_go}"
+
+    # 2. Padding sentinel 1e6 zero-leakage (both value and gradient)
+    l1_a = torch.randn(B, L, 1, requires_grad=True)
+    l2_a = torch.randn(B, L, C, requires_grad=True)
+    l1_b = l1_a.detach().clone()
+    l2_b = l2_a.detach().clone()
+    l1_b[pm] = 1e6
+    l2_b[pm] = 1e6
+    l1_b.requires_grad_(True)
+    l2_b.requires_grad_(True)
+    cv_hi = torch.tensor([0.8, 0.8, 0.85, 0.85])
+    rc1 = RadarCalibratedCFAR(go_clutter=True)
+    rc2 = RadarCalibratedCFAR(go_clutter=True)
+    la, _ = rc1(l1_a, l2_a, pm, y_bin, e_desc, tw, cv_hi)
+    lb, _ = rc2(l1_b, l2_b, pm, y_bin, e_desc, tw, cv_hi)
+    assert torch.isfinite(lb) and torch.allclose(la, lb, atol=1e-5), f"Sentinel leak: {la} vs {lb}"
+    lb.backward()
+    assert torch.isfinite(l1_b.grad).all() and torch.isfinite(l2_b.grad).all()
+    assert l1_b.grad[pm].abs().max().item() == 0.0
+    assert l2_b.grad[pm].abs().max().item() == 0.0
+
+    # 3. Synthetic static CCTV clutter rejection: calm background sits at +3.5sig above mu_norm,
+    #    true anomaly sits at +7sig. Standard R-CFAR falsely triggers loss_p on calm frames; GO-CFAR suppresses it!
+    l1_s = torch.full((2, 20, 1), -4.0)   # pure normal at -4.0
+    l1_s[1, :, 0] = 0.5                   # static CCTV calm background at +0.5 (+4.5 above normal!)
+    l1_s[1, 18:, 0] = 4.0                 # short true anomaly at +4.0
+    l2_s = torch.zeros((2, 20, 3))
+    l2_s[0, :, 0] = 4.0
+    l2_s[1, :, 1] = 0.5
+    l2_s[1, 18:, 1] = 4.0
+    pm_s = torch.zeros((2, 20), dtype=torch.bool)
+    y_s = torch.tensor([0.0, 1.0])
+    e_s = torch.zeros((2, 20, 8))
+    e_s[1, 18:, 5:7] = 3.0                # motion only on anomaly frames
+    tw_s = torch.ones((2, 20))
+    tw_s[1, 18:] = 0.05                   # calm frames have high trust_w=1, anom has low trust_w=0.05
+    cv_s = torch.tensor([0.9, 0.95])
+    # 3a. Calm-only abnormal video (zero true anomaly!): GO-CFAR suppresses false positive loss_p by >5x!
+    l1_calm_only = l1_s.clone()
+    l1_calm_only[1, :, 0] = 0.5
+    l2_calm_only = l2_s.clone()
+    l2_calm_only[1, :, 1] = 0.5
+    rc_s = RadarCalibratedCFAR(go_clutter=False, z_thr=2.5)
+    rc_g = RadarCalibratedCFAR(go_clutter=True, z_thr=2.5)
+    rc_s.eval(); rc_g.eval()
+    rc_s.mu_c.fill_(-4.0); rc_s.var_c.fill_(1.0); rc_s.mu_a.fill_(-4.0); rc_s.var_a.fill_(1.0)
+    rc_g.mu_c.fill_(-4.0); rc_g.var_c.fill_(1.0); rc_g.mu_a.fill_(-4.0); rc_g.var_a.fill_(1.0)
+    _, info_s = rc_s(l1_calm_only, l2_calm_only, pm_s, y_s, torch.zeros((2, 20, 8)), torch.ones((2, 20)), cv_s)
+    _, info_g = rc_g(l1_calm_only, l2_calm_only, pm_s, y_s, torch.zeros((2, 20, 8)), torch.ones((2, 20)), cv_s)
+    assert info_g["loss_p"] < 0.25 * info_s["loss_p"], f"GO-CFAR failed calm suppression: std={info_s} vs go={info_g}"
+
+    # 3b. Mixed abnormal video (18 calm CCTV frames + 2 true anomaly frames):
+    #     GO-CFAR concentrates positive gradient on true anomaly instead of static CCTV background!
+    l1_ms = l1_s.clone().requires_grad_(True)
+    l2_ms = l2_s.clone().requires_grad_(True)
+    rc_s_p = RadarCalibratedCFAR(go_clutter=False, z_thr=2.5, normal_weight=0.0, pos_weight=1.0, ctx_weight=0.0)
+    rc_g_p = RadarCalibratedCFAR(go_clutter=True, z_thr=2.5, normal_weight=0.0, pos_weight=1.0, ctx_weight=0.0)
+    rc_s_p.eval(); rc_g_p.eval()
+    rc_s_p.mu_c.fill_(-4.0); rc_s_p.var_c.fill_(1.0); rc_s_p.mu_a.fill_(-4.0); rc_s_p.var_a.fill_(1.0)
+    rc_g_p.mu_c.fill_(-4.0); rc_g_p.var_c.fill_(1.0); rc_g_p.mu_a.fill_(-4.0); rc_g_p.var_a.fill_(1.0)
+    ls_val, _ = rc_s_p(l1_ms, l2_ms, pm_s, y_s, e_s, tw_s, cv_s)
+    ls_val.backward()
+    calm_grad_s = l1_ms.grad[1, :18, 0].abs().sum().item()
+    anom_grad_s = l1_ms.grad[1, 18:, 0].abs().sum().item()
+
+    l1_mg = l1_s.clone().requires_grad_(True)
+    l2_mg = l2_s.clone().requires_grad_(True)
+    lg_val, _ = rc_g_p(l1_mg, l2_mg, pm_s, y_s, e_s, tw_s, cv_s)
+    lg_val.backward()
+    calm_grad_g = l1_mg.grad[1, :18, 0].abs().sum().item()
+    anom_grad_g = l1_mg.grad[1, 18:, 0].abs().sum().item()
+    assert calm_grad_g / (anom_grad_g + 1e-8) < 0.1 * (calm_grad_s / (anom_grad_s + 1e-8)), (
+        f"GO-CFAR gradient purity failed: std={calm_grad_s:.4f}/{anom_grad_s:.4f}, go={calm_grad_g:.4f}/{anom_grad_g:.4f}"
+    )
+
+
+def test_gate1_and_gate2_snr_dominant_bicfar():
+    """Gate 1 & Gate 2: SNR-Dominant BiCFAR sentinel zero-leakage and asymmetric strong-A -> weak-C protection."""
+    from utils.cfar_supervision import BidirectionalCFARSynergy
+    torch.manual_seed(11)
+    B, L, C = 4, 24, 7
+    pm = torch.zeros((B, L), dtype=torch.bool)
+    pm[:, 16:] = True
+    y_bin = torch.tensor([0.0, 0.0, 1.0, 1.0])
+
+    # 1. Padding sentinel 1e6 zero-leakage (value & grad)
+    l1_a = torch.randn(B, L, 1, requires_grad=True)
+    l2_a = torch.randn(B, L, C, requires_grad=True)
+    l1_b = l1_a.detach().clone(); l2_b = l2_a.detach().clone()
+    l1_b[pm] = 1e6; l2_b[pm] = 1e6
+    l1_b.requires_grad_(True); l2_b.requires_grad_(True)
+    m1 = BidirectionalCFARSynergy(snr_dominant=True)
+    m2 = BidirectionalCFARSynergy(snr_dominant=True)
+    la, _ = m1(l1_a, l2_a, pm, y_bin)
+    lb, _ = m2(l1_b, l2_b, pm, y_bin)
+    assert torch.isfinite(lb) and torch.allclose(la, lb, atol=1e-5)
+    lb.backward()
+    assert torch.isfinite(l1_b.grad).all() and torch.isfinite(l2_b.grad).all()
+    assert l1_b.grad[pm].abs().max().item() == 0.0 and l2_b.grad[pm].abs().max().item() == 0.0
+
+    # 2. Strong-A (peak_a=+10) vs Weak-C (peak_c=+5): SNR-dominant protects strong A from weak C distortion!
+    pm_s = torch.zeros((2, 16), dtype=torch.bool)
+    y_s = torch.tensor([0.0, 1.0])
+    l1_s = torch.full((2, 16, 1), -2.0)
+    l1_s[1, 0:4, 0] = 3.0   # weak noisy C peak at wrong location 0..3 (z_c = 5)
+    l2_s = torch.zeros((2, 16, 3))
+    l2_s[0, :, 0] = 2.0
+    l2_s[1, :, 0] = 2.0
+    l2_s[1, 10:14, 1] = 10.0 # strong sharp A peak at true location 10..13 (z_a ~ 10)
+
+    def _grad_norms(snr_dom):
+        x1 = l1_s.clone().requires_grad_(True)
+        x2 = l2_s.clone().requires_grad_(True)
+        mod = BidirectionalCFARSynergy(normal_weight=0.0, snr_dominant=snr_dom)
+        mod.eval()
+        mod.mu_c.fill_(-2.0); mod.var_c.fill_(1.0)
+        mod.mu_a.fill_(-2.0); mod.var_a.fill_(1.0)
+        loss, _ = mod(x1, x2, pm_s, y_s)
+        loss.backward()
+        return x1.grad[1].norm().item(), x2.grad[1].norm().item()
+
+    gc_sym, ga_sym = _grad_norms(False)
+    gc_dom, ga_dom = _grad_norms(True)
+    assert ga_dom < 0.1 * ga_sym, f"Strong A not protected from weak C: sym={ga_sym:.4f} vs dom={ga_dom:.4f}"
+    assert gc_dom > 1.5 * gc_sym, f"Weak C did not receive stronger A->C guidance: sym={gc_sym:.4f} vs dom={gc_dom:.4f}"

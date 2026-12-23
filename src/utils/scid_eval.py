@@ -66,6 +66,7 @@ def evaluate_full(
     off_f = 0
 
     with torch.no_grad():
+        cached_tf = model.encode_textprompt(prompt_text) if hasattr(model, "encode_textprompt") else None
         for item in testloader:
             visual = item[0].squeeze(0)
             length = int(item[2])
@@ -90,7 +91,7 @@ def evaluate_full(
                     lengths[j] = rem
 
             padding_mask = get_batch_mask(lengths, maxlen).to(device)
-            _, logits1, logits2 = model(visual, padding_mask, prompt_text, lengths)
+            _, logits1, logits2 = model(visual, padding_mask, prompt_text, lengths, cached_text_features=cached_tf)
 
             # Collect internal diagnostics on single-chunk abnormal videos (exact same slice as baseline check)
             if compute_diagnostics and len_cur <= maxlen and hasattr(model, "last_aux") and model.last_aux:
@@ -150,6 +151,12 @@ def evaluate_full(
         for j in range(5):
             res[f"mAP@{iou[j]:.1f}"] = float(dmap[j])
         res["avg_dmap"] = float(np.mean(dmap[:5]))
+
+    if not compute_diagnostics:
+        if save_npz_path:
+            os.makedirs(os.path.dirname(save_npz_path) or ".", exist_ok=True)
+            np.savez_compressed(save_npz_path, scores1=s1, margins1=m1, scores2=s2, margins2=m2, lengths=lens)
+        return res
 
     # Detailed breakdown on the dataset's primary branch (C for UCF, A for XD)
     p_scores = s1 if dataset == "ucf" else s2

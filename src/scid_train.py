@@ -1,3 +1,5 @@
+import warnings
+warnings.filterwarnings("ignore", message="Support for mismatched key_padding_mask")
 """Unified single-seed trainer for SCID (Plan A) across UCF-Crime and XD-Violence."""
 import argparse
 import copy
@@ -22,6 +24,11 @@ from utils.cfar_supervision import (
     anomaly_margin_c,
     anomaly_margin_a,
     cfar_bilateral_supervision,
+    stap_null_steering_loss,
+    stap_scr_loss,
+    target_locked_clasm,
+    BidirectionalCFARSynergy,
+    RadarCalibratedCFAR,
     entropy_adaptive_clas2,
     entropy_adaptive_clasm,
 )
@@ -49,23 +56,33 @@ def setup_seed(seed: int):
 
 
 def orig_clas2(logits, labels, lengths, device):
-    instance_logits = torch.zeros(0, device=device)
-    y = (1 - labels[:, 0].reshape(labels.shape[0])).to(device)
+    y = (1.0 - labels[:, 0].reshape(-1)).to(device=device, dtype=torch.float32)
     probs = torch.sigmoid(logits).reshape(logits.shape[0], logits.shape[1])
-    for i in range(probs.shape[0]):
-        k = int(int(lengths[i]) / 16 + 1)
-        tmp, _ = torch.topk(probs[i, :int(lengths[i])], k=k, largest=True)
-        instance_logits = torch.cat([instance_logits, torch.mean(tmp).view(1)], dim=0)
+    B, L = probs.shape
+    lens = lengths.to(device=device, dtype=torch.long).reshape(-1)
+    pos = torch.arange(L, device=device).unsqueeze(0)
+    valid = pos < lens.unsqueeze(1)
+    ks = (lens // 16 + 1).clamp(min=1, max=L)
+    k_max = int(ks.max().item())
+    masked_p = probs.masked_fill(~valid, -1.0)
+    top_vals, _ = torch.topk(masked_p, k=k_max, dim=1, largest=True)
+    k_mask = (torch.arange(k_max, device=device).unsqueeze(0) < ks.unsqueeze(1)).to(top_vals.dtype)
+    instance_logits = (top_vals * k_mask).sum(dim=1) / ks.to(top_vals.dtype)
     return F.binary_cross_entropy(instance_logits, y)
 
 
 def orig_clasm(logits, labels, lengths, device):
-    instance_logits = torch.zeros(0, device=device)
-    norm_labels = (labels / torch.sum(labels, dim=1, keepdim=True)).to(device)
-    for i in range(logits.shape[0]):
-        k = int(int(lengths[i]) / 16 + 1)
-        tmp, _ = torch.topk(logits[i, :int(lengths[i])], k=k, largest=True, dim=0)
-        instance_logits = torch.cat([instance_logits, torch.mean(tmp, 0, keepdim=True)], dim=0)
+    norm_labels = (labels / torch.sum(labels, dim=1, keepdim=True)).to(device=device, dtype=torch.float32)
+    B, L, C = logits.shape
+    lens = lengths.to(device=device, dtype=torch.long).reshape(-1)
+    pos = torch.arange(L, device=device).unsqueeze(0)
+    valid = (pos < lens.unsqueeze(1)).unsqueeze(-1)
+    ks = (lens // 16 + 1).clamp(min=1, max=L)
+    k_max = int(ks.max().item())
+    masked_l = logits.masked_fill(~valid, -1e9)
+    top_vals, _ = torch.topk(masked_l, k=k_max, dim=1, largest=True)
+    k_mask = (torch.arange(k_max, device=device).unsqueeze(0) < ks.unsqueeze(1)).unsqueeze(-1).to(top_vals.dtype)
+    instance_logits = (top_vals * k_mask).sum(dim=1) / ks.unsqueeze(-1).to(top_vals.dtype)
     return -torch.mean(torch.sum(norm_labels * F.log_softmax(instance_logits, dim=1), dim=1), dim=0)
 
 
@@ -93,10 +110,51 @@ def build_parser():
     # Single-variable SCID toggles (UNIFIED defaults across both UCF & XD!)
     p.add_argument("--scid-clutter", action="store_true", help="Module 1: Input SCSC residual injection")
     p.add_argument("--scid-innov-graph", action="store_true", help="Module 2A: Clutter-free innovation GCN graph")
-    p.add_argument("--scid-asym-prompt", default="off", choices=["off", "fg_only", "dual"],
+    p.add_argument("--scid-asym-prompt", default="off", choices=["off", "fg_only", "dual", "gated_fg", "gated_dual"],
                    help="Module 2B: Non-negative asymmetric prompt modulation")
     p.add_argument("--scid-cfar-sup", action="store_true", help="Module 3A: Unified CFAR bilateral supervision")
     p.add_argument("--scid-adapt-mil", action="store_true", help="Module 3B: Entropy-adaptive MIL pooling")
+    p.add_argument("--scid-stap-null", action="store_true", help="Module 3-R3: STAP Clutter Null-Steering (zero warmup, zero noisy pos)")
+    p.add_argument("--stap-weight", default=0.5, type=float)
+    p.add_argument("--stap-normal-weight", default=1.0, type=float)
+    p.add_argument("--stap-null-weight", default=1.0, type=float)
+    p.add_argument("--stap-snip-weight", default=0.0, type=float)
+    p.add_argument("--scid-clutter-rank", default=0, type=int, help=">0 enables zero-init low-rank M1 innovation adapter")
+    p.add_argument("--scid-stap-scr", action="store_true", help="Module 3-R4: Radar STAP Signal-to-Clutter Ratio (SCR) Maximization")
+    p.add_argument("--scr-weight", default=0.25, type=float)
+    p.add_argument("--scr-margin", default=4.0, type=float)
+    p.add_argument("--scr-normal-weight", default=0.25, type=float)
+    p.add_argument("--scid-energy-preserve", action="store_true", help="Energy-preserving Radar Notch M1 (no destructive LayerNorm)")
+    p.add_argument("--scid-mti", action="store_true", help="Add local Moving Target Indicator (MTI) temporal innovation")
+    p.add_argument("--scid-mti-window", default=9, type=int)
+    p.add_argument("--do-clutter-mode", default="off", choices=["off", "both", "a2n", "n2a"], help="Module 3-R5: Empirical-Bayes Counterfactual Clutter Transplant")
+    p.add_argument("--do-clutter-prob", default=0.5, type=float)
+    p.add_argument("--do-clutter-xi", default=1.0, type=float)
+    p.add_argument("--scid-vattn-mode", default="orig", choices=["orig", "off", "declutter_gated"], help="Module 3A: Clutter-decoupled visual prompting")
+    p.add_argument("--scid-zero-mlp1", action="store_true", help="Module 3B: Zero-init mlp1.c_proj to preserve CLIP text manifold at step 0")
+    p.add_argument("--scid-text-anchor", default=0.0, type=float, help="Module 3C: vMF Zero-Shot CLIP Semantic Manifold Anchor weight")
+    p.add_argument("--scid-tl-clasm", action="store_true", help="Module 3-R7: Target-Locked Foreground Alignment MIL (fixes CLASM Class-0 background suppression bug)")
+    p.add_argument("--protocol", default="clean", choices=["clean", "origin"], help="origin = exact official VadCLIP-Origin backbone (padding=False) + epoch-end best restore")
+    p.add_argument("--no-origin-restore", action="store_true", help="Use origin backbone (padding=False) WITHOUT epoch-end restore (for zero-leakage audit)")
+    p.add_argument("--scid-bicfar", action="store_true", help="Plan A Module 3: Reference-Standardized Bidirectional Cross-Branch Synergy (BiCFAR)")
+    p.add_argument("--bicfar-weight", default=0.25, type=float)
+    p.add_argument("--bicfar-tau", default=1.0, type=float)
+    p.add_argument("--bicfar-normal-tau", default=2.0, type=float)
+    p.add_argument("--bicfar-normal-weight", default=1.0, type=float)
+    p.add_argument("--bicfar-snr-dominant", action="store_true", help="Zero-param SNR-dominant cross-branch routing (higher-SNR teaches lower-SNR)")
+    p.add_argument("--scid-pulse-rank", default=0, type=int, help=">0 enables zero-init 3-scale Radar Pulse-Canceller input adapter")
+    p.add_argument("--scid-dyngate", action="store_true", help="Appearance-Conditioned Dynamic Innovation Gate at C & A readouts")
+    p.add_argument("--adapter-lr-mult", default=1.0, type=float, help="LR multiplier for zero-init pulse/dyngate adapters (default 1.0)")
+    p.add_argument("--scid-rcfar", action="store_true", help="Module 3 (R-CFAR): Continuous Radar-Calibrated CFAR Supervision")
+    p.add_argument("--rcfar-weight", default=0.5, type=float)
+    p.add_argument("--rcfar-z-thr", default=2.5, type=float)
+    p.add_argument("--rcfar-normal-weight", default=0.5, type=float)
+    p.add_argument("--rcfar-pos-weight", default=1.0, type=float)
+    p.add_argument("--rcfar-ctx-weight", default=0.25, type=float)
+    p.add_argument("--rcfar-dual-loc", default=-1e9, type=float, help=">=-10 enables Dual-Reference local CA-CFAR pedestal guard on q_pos")
+    p.add_argument("--rcfar-peak-tau", default=0.0, type=float, help=">0 enables Peak-Anchored Proximity decay exp(-(z_max-z)/tau)")
+    p.add_argument("--rcfar-snr-gate", default=-1e9, type=float, help=">=-10 enables zero-manual-warmup SNR self-gate sigmoid(mean(z_max) - snr_gate)")
+    p.add_argument("--rcfar-go-clutter", action="store_true", help="Enable Clutter-Map Greatest-Of CFAR (GO-CFAR) reference floor mu_ref(v)")
 
     # Unified hyperparameters (NEVER hand-split across datasets!)
     p.add_argument("--prior-strength", default=8.0, type=float)
@@ -164,20 +222,66 @@ def main():
         scid_asym_prompt=args.scid_asym_prompt,
         scid_prior_strength=args.prior_strength,
         scid_graph_tau=args.graph_tau,
+        scid_clutter_rank=args.scid_clutter_rank,
+        scid_energy_preserve=args.scid_energy_preserve,
+        scid_mti=args.scid_mti,
+        scid_mti_window=args.scid_mti_window,
+        scid_vattn_mode=args.scid_vattn_mode,
+        scid_zero_mlp1=args.scid_zero_mlp1,
+        origin_backbone=(args.protocol == "origin"),
+        scid_pulse_rank=args.scid_pulse_rank,
+        scid_dyngate=args.scid_dyngate,
     ).to(device)
 
     external_prior_calc = None
     if model.clutter_canceller is not None:
         model.load_normal_prior(cfg["prior_path"])
-    elif args.scid_cfar_sup:
+    elif args.scid_cfar_sup or args.scid_stap_null or args.scid_stap_scr or args.do_clutter_mode != "off" or args.scid_text_anchor > 0.0 or args.scid_rcfar:
         from utils.clutter_cancellation import ShrinkageClutterCanceller
-        external_prior_calc = ShrinkageClutterCanceller(512, args.prior_strength).to(device)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(202602)
+            external_prior_calc = ShrinkageClutterCanceller(512, args.prior_strength).to(device)
         external_prior_calc.load_prior(cfg["prior_path"])
 
+    rcfar_mod = None
+    if args.scid_rcfar:
+        rcfar_mod = RadarCalibratedCFAR(
+            momentum=0.95, z_thr=args.rcfar_z_thr,
+            normal_weight=args.rcfar_normal_weight,
+            pos_weight=args.rcfar_pos_weight,
+            ctx_weight=args.rcfar_ctx_weight,
+            dual_loc=args.rcfar_dual_loc,
+            peak_tau=args.rcfar_peak_tau,
+            snr_gate=args.rcfar_snr_gate,
+            go_clutter=args.rcfar_go_clutter,
+        ).to(device)
+    bicfar_mod = None
+    if args.scid_bicfar:
+        bicfar_mod = BidirectionalCFARSynergy(
+            momentum=0.95, tau=args.bicfar_tau,
+            normal_tau=args.bicfar_normal_tau,
+            normal_weight=args.bicfar_normal_weight,
+            snr_dominant=args.bicfar_snr_dominant,
+        ).to(device)
     n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"[INIT] dataset={args.dataset} tag={args.tag} seed={args.seed} trainable_params={n_trainable:,}", flush=True)
 
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=cfg["lr"])
+    base_params, gate_params, adapter_params = [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if ("raw_alpha_innov" in name) or ("raw_alpha_mti" in name) or ("vattn_gate" in name):
+            gate_params.append(p)
+        elif ("pulse_down" in name) or ("pulse_up" in name) or ("dyngate_" in name):
+            adapter_params.append(p)
+        else:
+            base_params.append(p)
+    param_groups = [{"params": base_params, "lr": cfg["lr"]}]
+    if adapter_params:
+        param_groups.append({"params": adapter_params, "lr": cfg["lr"] * float(args.adapter_lr_mult)})
+    if gate_params:
+        param_groups.append({"params": gate_params, "lr": 1e-2, "weight_decay": 0.0})
+    optimizer = torch.optim.AdamW(param_groups, lr=cfg["lr"])
     scheduler = MultiStepLR(optimizer, cfg["milestones"], 0.1)
 
     best_primary = -1.0
@@ -229,14 +333,24 @@ def main():
                 lengths = vlen.to(device)
 
             padding_mask = get_batch_mask(lengths, 256).to(device)
-            text_features, logits1, logits2 = model(visual, padding_mask, prompt_text, lengths)
+            visual_in = visual
+            if args.do_clutter_mode != "off":
+                y_bin_do = (1.0 - text_labels[:, 0]).reshape(-1)
+                cc_mod = model.clutter_canceller if model.clutter_canceller is not None else external_prior_calc
+                visual_in, _ = cc_mod.counterfactual_clutter_transplant(
+                    visual, padding_mask, y_bin_do,
+                    p_do=args.do_clutter_prob,
+                    xi_max=args.do_clutter_xi,
+                    mode=args.do_clutter_mode,
+                )
+            text_features, logits1, logits2 = model(visual_in, padding_mask, prompt_text, lengths)
 
             if args.scid_adapt_mil:
                 loss1 = entropy_adaptive_clas2(logits1, text_labels, lengths, tau=args.adapt_mil_tau)
                 loss2 = entropy_adaptive_clasm(logits2, text_labels, lengths, tau=args.adapt_mil_tau)
             else:
                 loss1 = orig_clas2(logits1, text_labels, lengths, device)
-                loss2 = orig_clasm(logits2, text_labels, lengths, device)
+                loss2 = target_locked_clasm(logits2, text_labels, lengths, device) if args.scid_tl_clasm else orig_clasm(logits2, text_labels, lengths, device)
 
             loss3 = prompt_sep_loss(text_features, cfg["num_anom"], cfg["sep_scale"], device)
             loss = loss1 + loss2 + loss3
@@ -268,6 +382,70 @@ def main():
                     loss_cfar = loss_cfar + la / n_br
                 loss = loss + args.cfar_weight * loss_cfar
 
+            if args.scid_stap_null:
+                y_bin = (1.0 - text_labels[:, 0]).reshape(-1)
+                if model.clutter_canceller is not None:
+                    trust_w = model.last_aux["trust_w"]
+                else:
+                    trust_w, _ = external_prior_calc.compute_normality_trust(visual, padding_mask)
+                ls, _ = stap_null_steering_loss(
+                    logits1, logits2, padding_mask, y_bin, trust_w,
+                    model.last_aux["bg_logit1"], model.last_aux["bg_logits2"], model.last_aux["c_v"],
+                    snippet_null_weight=args.stap_snip_weight,
+                    normal_weight=args.stap_normal_weight,
+                    null_weight=args.stap_null_weight,
+                    stats=cfar_stats_c,
+                )
+                loss_cfar = loss_cfar + ls
+                loss = loss + args.stap_weight * ls
+
+            if args.scid_stap_scr:
+                y_bin = (1.0 - text_labels[:, 0]).reshape(-1)
+                lscr, _ = stap_scr_loss(
+                    logits1, logits2, padding_mask, y_bin,
+                    model.last_aux["bg_logit1"], model.last_aux["bg_logits2"], model.last_aux["c_v"],
+                    scr_margin=args.scr_margin,
+                    normal_weight=args.scr_normal_weight,
+                    scr_weight=1.0,
+                    stats=cfar_stats_c,
+                )
+                loss_cfar = loss_cfar + lscr
+                loss = loss + args.scr_weight * lscr
+
+            if args.scid_text_anchor > 0.0:
+                cc_mod = model.clutter_canceller if model.clutter_canceller is not None else external_prior_calc
+                zs_tf = F.normalize(cc_mod.zs_text_features.to(device=device, dtype=torch.float32), dim=-1, eps=1e-6)
+                tf_fin = model.last_aux["text_features_final"].float()  # [B, C, D]
+                tf_fin_u = F.normalize(tf_fin, dim=-1, eps=1e-6)
+                # Empirical-Bayes vMF Semantic Manifold Anchor (1 - cos) over final adapted class prototypes
+                loss_anchor = (1.0 - (tf_fin_u * zs_tf.unsqueeze(0)).sum(dim=-1)).mean()
+                loss_cfar = loss_cfar + loss_anchor
+                loss = loss + float(args.scid_text_anchor) * loss_anchor
+
+            if bicfar_mod is not None:
+                y_bin_bf = (1.0 - text_labels[:, 0]).reshape(-1)
+                l_bf, _ = bicfar_mod(logits1, logits2, padding_mask, y_bin_bf, stats=cfar_stats_c)
+                loss_cfar = loss_cfar + l_bf
+                loss = loss + float(args.bicfar_weight) * l_bf
+
+            if rcfar_mod is not None:
+                y_bin_rc = (1.0 - text_labels[:, 0]).reshape(-1)
+                if args.do_clutter_mode == "off" and model.clutter_canceller is not None and model.last_aux.get("e_desc") is not None:
+                    e_desc_rc = model.last_aux["e_desc"]
+                    tw_rc = model.last_aux["trust_w"]
+                    cv_rc = model.last_aux["c_v"]
+                else:
+                    cc_ref = model.clutter_canceller if model.clutter_canceller is not None else external_prior_calc
+                    with torch.no_grad():
+                        out_ext = cc_ref(visual, padding_mask)
+                    e_desc_rc = out_ext["e_desc"]
+                    tw_rc = out_ext["trust_w"]
+                    valid_ext = (~padding_mask).float()
+                    cv_rc = (1.0 - out_ext["kappa"].float()) * (tw_rc.sum(dim=1) / valid_ext.sum(dim=1).clamp_min(1.0))
+                l_rc, _ = rcfar_mod(logits1, logits2, padding_mask, y_bin_rc, e_desc_rc, tw_rc, cv_rc, stats=cfar_stats_c)
+                loss_cfar = loss_cfar + l_rc
+                loss = loss + float(args.rcfar_weight) * l_rc
+
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -283,6 +461,8 @@ def main():
 
         scheduler.step()
         ep_res = run_eval(f"ep{e+1}_end", full_diag=(e == args.max_epoch - 1))
+        if args.protocol == "origin" and (not args.no_origin_restore) and (e < args.max_epoch - 1) and best_state is not None:
+            model.load_state_dict(best_state, strict=True)
         ep_sec = time.time() - ep_t0
         alpha_val = float(model.clutter_canceller.alpha_innov.item()) if model.clutter_canceller is not None else 0.0
         rec = {

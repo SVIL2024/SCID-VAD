@@ -3,7 +3,7 @@ import os
 import urllib
 import warnings
 from typing import Any, Union, List
-from pkg_resources import packaging
+import packaging, packaging.version
 
 import torch
 from PIL import Image
@@ -117,7 +117,7 @@ def load(name: str, device: Union[str, torch.device] = "cuda" if torch.cuda.is_a
         A torchvision transform that converts a PIL image into a tensor that the returned model can take as its input
     """
     if name in _MODELS:
-        model_path = _download(_MODELS[name], download_root or os.path.expanduser("~/.cache/clip"))
+        model_path = _download(_MODELS[name], (download_root or os.environ.get("CLIP_CACHE_DIR") or (r"E:\kak\EDSS\.cache\clip" if os.path.isdir(r"E:\kak\EDSS\.cache\clip") else os.path.expanduser("~/.cache/clip"))))
     elif os.path.isfile(name):
         model_path = name
     else:

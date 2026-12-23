@@ -1,0 +1,18 @@
+# Install a PyTorch/torchvision pair compatible with the target CUDA runtime.
+# The unpinned entries below keep the repository usable across supported
+# environments; the experiments were checked with Python 3.10 and PyTorch
+# 2.6.0.
+torch>=2.0
+torchvision>=0.15
+numpy>=1.21
+pandas>=1.3
+scipy>=1.7
+scikit-learn>=1.0
+opencv-python>=4.5
+Pillow>=8.0
+matplotlib>=3.7
+tqdm>=4.60
+setuptools>=65
+packaging>=21
+ftfy>=6.1
+regex>=2022.1

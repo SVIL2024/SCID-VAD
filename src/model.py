@@ -6,7 +6,9 @@ import torch.nn.functional as F
 from torch import nn
 from clip import clip
 from utils.layers import GraphConvolution, DistanceAdj
-from utils.clutter_cancellation import ShrinkageClutterCanceller, build_innovation_adjacency
+from utils.clutter_cancellation import (
+    ShrinkageClutterCanceller, build_innovation_adjacency, compute_log_doppler_snr,
+)
 
 
 class LayerNorm(nn.LayerNorm):
@@ -75,7 +77,7 @@ class CLIPVAD(nn.Module):
                  scid_innov_graph: bool = False,
                  scid_asym_prompt: str = "off",
                  scid_prior_strength: float = 8.0,
-                 scid_graph_tau: float = 0.25,
+                 scid_graph_tau: float = 0.0,
                  scid_clutter_rank: int = 0,
                  scid_energy_preserve: bool = False,
                  scid_mti: bool = False,
@@ -84,7 +86,10 @@ class CLIPVAD(nn.Module):
                  scid_zero_mlp1: bool = False,
                  origin_backbone: bool = False,
                  scid_pulse_rank: int = 0,
-                 scid_dyngate: bool = False):
+                 scid_dyngate: bool = False,
+                 scid_graph_mode: str = "sqrelu",
+                 scid_doppler_head: str = "off",
+                 scid_local_mti_rank: int = 0):
         super().__init__()
 
         self.num_class = num_class
@@ -109,6 +114,9 @@ class CLIPVAD(nn.Module):
         self.origin_backbone = bool(origin_backbone)
         self.scid_pulse_rank = int(scid_pulse_rank)
         self.scid_dyngate = bool(scid_dyngate)
+        self.scid_graph_mode = str(scid_graph_mode)
+        self.scid_doppler_head = str(scid_doppler_head)
+        self.scid_local_mti_rank = int(scid_local_mti_rank)
         self.last_aux = {}
 
         self.temporal = Transformer(
@@ -194,9 +202,61 @@ class CLIPVAD(nn.Module):
             else:
                 self.vattn_gate = None
 
+            # Frozen train-normal log-Doppler prior buffers (0 trainable params, 0 drift, 0 test data)
+            self._uses_doppler = (self.scid_doppler_head != "off") or (self.scid_local_mti_rank > 0)
+            if self._uses_doppler:
+                self.register_buffer("dop_mu_lv1", torch.tensor(0.0))
+                self.register_buffer("dop_sd_lv1", torch.tensor(1.0))
+                self.register_buffer("dop_mu_lm5", torch.tensor(0.0))
+                self.register_buffer("dop_sd_lm5", torch.tensor(1.0))
+                self.register_buffer("dop_ready", torch.tensor(False))
+
+            # Positive-polarity monotonic Doppler calibration head (sign-flip immune!)
+            if self.scid_doppler_head in ("scalar", "gated"):
+                self.raw_dop_c = nn.Parameter(torch.tensor(-3.5))  # softplus(-3.5) ~ 0.030
+                self.raw_dop_a = nn.Parameter(torch.tensor(-3.5))
+                if self.scid_doppler_head == "gated":
+                    self.dop_gate_c = nn.Linear(visual_width, 1)
+                    self.dop_gate_a = nn.Linear(visual_width, 1)
+                    nn.init.zeros_(self.dop_gate_c.weight)
+                    nn.init.zeros_(self.dop_gate_c.bias)
+                    nn.init.zeros_(self.dop_gate_a.weight)
+                    nn.init.zeros_(self.dop_gate_a.bias)
+                else:
+                    self.dop_gate_c = None
+                    self.dop_gate_a = None
+            else:
+                self.raw_dop_c = None
+                self.raw_dop_a = None
+                self.dop_gate_c = None
+                self.dop_gate_a = None
+
+            # Local clutter-immune 2-pulse + MTI-5 residual adapter (no global-mean x_perp inversion!)
+            if self.scid_local_mti_rank > 0:
+                self.lmti_down = nn.Linear(visual_width * 2, self.scid_local_mti_rank)
+                self.lmti_up = nn.Linear(self.scid_local_mti_rank, visual_width)
+                nn.init.zeros_(self.lmti_up.weight)
+                nn.init.zeros_(self.lmti_up.bias)
+            else:
+                self.lmti_down = None
+                self.lmti_up = None
+
     def load_normal_prior(self, prior_path: str):
         if self.clutter_canceller is not None:
             self.clutter_canceller.load_prior(prior_path)
+
+    def load_doppler_prior(self, doppler_prior_path: str):
+        if not self._uses_doppler:
+            return
+        if not doppler_prior_path:
+            raise FileNotFoundError("Doppler prior path is empty")
+        p = torch.load(doppler_prior_path, map_location="cpu", weights_only=False)
+        dev = self.dop_mu_lv1.device
+        self.dop_mu_lv1.copy_(p["mu_lv1"].to(device=dev, dtype=torch.float32))
+        self.dop_sd_lv1.copy_(p["sd_lv1"].to(device=dev, dtype=torch.float32).clamp_min(1e-3))
+        self.dop_mu_lm5.copy_(p["mu_lm5"].to(device=dev, dtype=torch.float32))
+        self.dop_sd_lm5.copy_(p["sd_lm5"].to(device=dev, dtype=torch.float32).clamp_min(1e-3))
+        self.dop_ready.fill_(True)
 
     def initialize_parameters(self):
         nn.init.normal_(self.text_prompt_embeddings.weight, std=0.01)
@@ -266,6 +326,12 @@ class CLIPVAD(nn.Module):
         )
 
         # Module 1: compute drift-free normality trust weights & optional clutter-orthogonal input injection
+        z_dop = None
+        if self._uses_doppler and bool(self.dop_ready.item()):
+            z_dop, x_vel_u, x_m5_u = compute_log_doppler_snr(
+                images, effective_pmask,
+                self.dop_mu_lv1, self.dop_sd_lv1, self.dop_mu_lm5, self.dop_sd_lm5,
+            )
         scsc_out = None
         if self.clutter_canceller is not None:
             scsc_out = self.clutter_canceller(images, effective_pmask)
@@ -277,6 +343,12 @@ class CLIPVAD(nn.Module):
         else:
             images_in = images
             trust_w = (~effective_pmask).to(dtype=torch.float32)
+
+        if self.lmti_down is not None and z_dop is not None:
+            vm = (~effective_pmask).unsqueeze(-1).to(images_in.dtype)
+            inp2 = torch.cat([x_vel_u, x_m5_u], dim=-1) * vm
+            images_in = (images_in.masked_fill(effective_pmask.unsqueeze(-1), 0.0)
+                         + self.lmti_up(F.gelu(self.lmti_down(inp2))) * vm)
 
         position_ids = torch.arange(self.visual_length, device=images.device)
         position_ids = position_ids.unsqueeze(0).expand(images.shape[0], -1)
@@ -293,7 +365,7 @@ class CLIPVAD(nn.Module):
         # Module 2A: Clutter-free innovation graph vs original adj4
         if self.scid_innov_graph:
             adj, h_perp = build_innovation_adjacency(
-                x, trust_w, effective_pmask, tau=self.scid_graph_tau
+                x, trust_w, effective_pmask, tau=self.scid_graph_tau, mode=self.scid_graph_mode
             )
         else:
             adj = self.adj4(x, lengths)
@@ -325,6 +397,7 @@ class CLIPVAD(nn.Module):
             "e_perp": scsc_out["e_perp"].detach() if scsc_out is not None else None,
             "h_perp": h_perp.detach() if h_perp is not None else None,
             "e_desc": scsc_out["e_desc"].detach() if scsc_out is not None else None,
+            "z_dop": z_dop.detach() if z_dop is not None else None,
         }
         return x
 
@@ -473,6 +546,24 @@ class CLIPVAD(nn.Module):
             logits1 = logits1 + dl1
             # Subtract da from Class-0 (Normal) logit ONLY -> exact +da on anomaly log-odds, 0% distortion of anomaly classes 1..C-1!
             logits2 = torch.cat([logits2[..., :1] - da.unsqueeze(-1), logits2[..., 1:]], dim=-1)
+        if self.raw_dop_c is not None and self.last_aux.get("z_dop") is not None:
+            zd = self.last_aux["z_dop"].to(device=visual_features.device, dtype=visual_features.dtype)
+            beta_c = F.softplus(self.raw_dop_c).to(visual_features.dtype)
+            beta_a = F.softplus(self.raw_dop_a).to(visual_features.dtype)
+            if self.dop_gate_c is not None:
+                # Strictly positive appearance-conditioned semantic gate in (0, 2) (0-init -> 1.0)
+                gc_d = 2.0 * torch.sigmoid(self.dop_gate_c(visual_features_norm)).squeeze(-1)
+                ga_d = 2.0 * torch.sigmoid(self.dop_gate_a(visual_features_norm)).squeeze(-1)
+            else:
+                gc_d = 1.0
+                ga_d = 1.0
+            dl1_d = (beta_c * gc_d * zd).unsqueeze(-1)
+            da_d = beta_a * ga_d * zd
+            if padding_mask is not None:
+                dl1_d = dl1_d.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+                da_d = da_d.masked_fill(padding_mask, 0.0)
+            logits1 = logits1 + dl1_d
+            logits2 = torch.cat([logits2[..., :1] - da_d.unsqueeze(-1), logits2[..., 1:]], dim=-1)
         if (not self.origin_backbone) and (padding_mask is not None):
             logits2 = logits2.masked_fill(padding_mask.unsqueeze(-1), 0)
 

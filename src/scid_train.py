@@ -1,5 +1,5 @@
 import warnings
-warnings.filterwarnings("ignore", message="Support for mismatched key_padding_mask")
+warnings.filterwarnings("ignore", category=UserWarning)
 """Unified single-seed trainer for SCID (Plan A) across UCF-Crime and XD-Violence."""
 import argparse
 import copy
@@ -136,6 +136,9 @@ def build_parser():
     p.add_argument("--scid-tl-clasm", action="store_true", help="Module 3-R7: Target-Locked Foreground Alignment MIL (fixes CLASM Class-0 background suppression bug)")
     p.add_argument("--protocol", default="clean", choices=["clean", "origin"], help="origin = exact official VadCLIP-Origin backbone (padding=False) + epoch-end best restore")
     p.add_argument("--no-origin-restore", action="store_true", help="Use origin backbone (padding=False) WITHOUT epoch-end restore (for zero-leakage audit)")
+    p.add_argument("--epoch-restore", action="store_true", help="Restore best checkpoint at end of each epoch on any protocol (matches VadCLIP-ebh tracker.restore)")
+    p.add_argument("--eval-step-style", default="scid", choices=["scid", "orig"], help="orig matches VadCLIP i %% eval_every == 0 and i != 0")
+    p.add_argument("--deterministic", action="store_true", help="Enable deterministic algorithms matching VadCLIP-ebh")
     p.add_argument("--scid-bicfar", action="store_true", help="Plan A Module 3: Reference-Standardized Bidirectional Cross-Branch Synergy (BiCFAR)")
     p.add_argument("--bicfar-weight", default=0.25, type=float)
     p.add_argument("--bicfar-tau", default=1.0, type=float)
@@ -155,10 +158,17 @@ def build_parser():
     p.add_argument("--rcfar-peak-tau", default=0.0, type=float, help=">0 enables Peak-Anchored Proximity decay exp(-(z_max-z)/tau)")
     p.add_argument("--rcfar-snr-gate", default=-1e9, type=float, help=">=-10 enables zero-manual-warmup SNR self-gate sigmoid(mean(z_max) - snr_gate)")
     p.add_argument("--rcfar-go-clutter", action="store_true", help="Enable Clutter-Map Greatest-Of CFAR (GO-CFAR) reference floor mu_ref(v)")
+    p.add_argument("--scid-graph-mode", default="sqrelu", choices=["sqrelu", "adapt_mean", "adapt_row"])
+    p.add_argument("--scid-doppler-head", default="off", choices=["off", "scalar", "gated"])
+    p.add_argument("--scid-local-mti-rank", default=0, type=int, help=">0 enables local clutter-immune 2-pulse+MTI5 residual adapter")
+    p.add_argument("--rcfar-mode", default="and", choices=["and", "soft_or", "sem_only"])
+    p.add_argument("--rcfar-dop-beta", default=0.5, type=float)
+    p.add_argument("--rcfar-use-zdop", action="store_true", help="Pass frozen train-normal log-Doppler SNR into R-CFAR")
+    p.add_argument("--dop-lr", default=1e-2, type=float, help="LR for raw_dop_* calibration scalars (default 1e-2)")
 
     # Unified hyperparameters (NEVER hand-split across datasets!)
     p.add_argument("--prior-strength", default=8.0, type=float)
-    p.add_argument("--graph-tau", default=0.25, type=float)
+    p.add_argument("--graph-tau", default=0.0, type=float)
     p.add_argument("--cfar-weight", default=0.5, type=float)
     p.add_argument("--cfar-pos-margin", default=1.0, type=float)
     p.add_argument("--cfar-warmup-epochs", default=1, type=int)
@@ -169,6 +179,10 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
+    if args.deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=True)
     setup_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     os.chdir(ROOT)
@@ -185,6 +199,7 @@ def main():
             train_list="list/ucf_CLIP_rgb.csv", test_list="list/ucf_CLIP_rgbtest.csv",
             gt_path="list/gt_ucf.npy", gt_seg="list/gt_segment_ucf.npy", gt_lbl="list/gt_label_ucf.npy",
             prior_path=os.path.join(args.prior_dir, "ucf_normal_prior.pt"),
+            doppler_prior_path=os.path.join(args.prior_dir, "ucf_doppler_prior.pt"),
             eval_every=args.eval_cadence if args.eval_cadence > 0 else 10,
         )
         normal_ds = UCFDataset(256, cfg["train_list"], False, cfg["label_map"], normal=True)
@@ -201,6 +216,7 @@ def main():
             train_list="list/xd_CLIP_rgb.csv", test_list="list/xd_CLIP_rgbtest.csv",
             gt_path="list/gt.npy", gt_seg="list/gt_segment.npy", gt_lbl="list/gt_label.npy",
             prior_path=os.path.join(args.prior_dir, "xd_normal_prior.pt"),
+            doppler_prior_path=os.path.join(args.prior_dir, "xd_doppler_prior.pt"),
             eval_every=args.eval_cadence,
         )
         train_ds = XDDataset(256, cfg["train_list"], False, cfg["label_map"])
@@ -231,7 +247,16 @@ def main():
         origin_backbone=(args.protocol == "origin"),
         scid_pulse_rank=args.scid_pulse_rank,
         scid_dyngate=args.scid_dyngate,
+        scid_graph_mode=args.scid_graph_mode,
+        scid_doppler_head=args.scid_doppler_head,
+        scid_local_mti_rank=args.scid_local_mti_rank,
     ).to(device)
+
+    if model._uses_doppler:
+        model.load_doppler_prior(cfg["doppler_prior_path"])
+    dop_prior_ext = None
+    if args.rcfar_use_zdop and (not model._uses_doppler):
+        dop_prior_ext = torch.load(cfg["doppler_prior_path"], map_location=device, weights_only=False)
 
     external_prior_calc = None
     if model.clutter_canceller is not None:
@@ -254,6 +279,8 @@ def main():
             peak_tau=args.rcfar_peak_tau,
             snr_gate=args.rcfar_snr_gate,
             go_clutter=args.rcfar_go_clutter,
+            rcfar_mode=args.rcfar_mode,
+            dop_beta=args.rcfar_dop_beta,
         ).to(device)
     bicfar_mod = None
     if args.scid_bicfar:
@@ -266,13 +293,15 @@ def main():
     n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"[INIT] dataset={args.dataset} tag={args.tag} seed={args.seed} trainable_params={n_trainable:,}", flush=True)
 
-    base_params, gate_params, adapter_params = [], [], []
+    base_params, gate_params, dop_params, adapter_params = [], [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         if ("raw_alpha_innov" in name) or ("raw_alpha_mti" in name) or ("vattn_gate" in name):
             gate_params.append(p)
-        elif ("pulse_down" in name) or ("pulse_up" in name) or ("dyngate_" in name):
+        elif "raw_dop_" in name:
+            dop_params.append(p)
+        elif ("pulse_down" in name) or ("pulse_up" in name) or ("dyngate_" in name) or ("dop_gate_" in name) or ("lmti_" in name):
             adapter_params.append(p)
         else:
             base_params.append(p)
@@ -281,6 +310,8 @@ def main():
         param_groups.append({"params": adapter_params, "lr": cfg["lr"] * float(args.adapter_lr_mult)})
     if gate_params:
         param_groups.append({"params": gate_params, "lr": 1e-2, "weight_decay": 0.0})
+    if dop_params:
+        param_groups.append({"params": dop_params, "lr": float(args.dop_lr), "weight_decay": 0.0})
     optimizer = torch.optim.AdamW(param_groups, lr=cfg["lr"])
     scheduler = MultiStepLR(optimizer, cfg["milestones"], 0.1)
 
@@ -442,7 +473,19 @@ def main():
                     tw_rc = out_ext["trust_w"]
                     valid_ext = (~padding_mask).float()
                     cv_rc = (1.0 - out_ext["kappa"].float()) * (tw_rc.sum(dim=1) / valid_ext.sum(dim=1).clamp_min(1.0))
-                l_rc, _ = rcfar_mod(logits1, logits2, padding_mask, y_bin_rc, e_desc_rc, tw_rc, cv_rc, stats=cfar_stats_c)
+                z_dop_rc = None
+                if args.rcfar_use_zdop:
+                    if model.last_aux.get("z_dop") is not None:
+                        z_dop_rc = model.last_aux["z_dop"]
+                    elif dop_prior_ext is not None:
+                        from utils.clutter_cancellation import compute_log_doppler_snr
+                        with torch.no_grad():
+                            z_dop_rc, _, _ = compute_log_doppler_snr(
+                                visual, padding_mask,
+                                dop_prior_ext["mu_lv1"], dop_prior_ext["sd_lv1"],
+                                dop_prior_ext["mu_lm5"], dop_prior_ext["sd_lm5"],
+                            )
+                l_rc, _ = rcfar_mod(logits1, logits2, padding_mask, y_bin_rc, e_desc_rc, tw_rc, cv_rc, stats=cfar_stats_c, z_dop=z_dop_rc)
                 loss_cfar = loss_cfar + l_rc
                 loss = loss + float(args.rcfar_weight) * l_rc
 
@@ -456,15 +499,27 @@ def main():
             lcfar_sum += float(loss_cfar.item())
             steps_done += 1
 
-            if cfg["eval_every"] > 0 and (i + 1) % cfg["eval_every"] == 0 and (i + 1) < n_steps:
-                run_eval(f"ep{e+1}_step{i+1}", full_diag=False)
+            if cfg["eval_every"] > 0:
+                do_eval = (
+                    (i % cfg["eval_every"] == 0 and i != 0)
+                    if args.eval_step_style == "orig"
+                    else ((i + 1) % cfg["eval_every"] == 0 and (i + 1) < n_steps)
+                )
+                if do_eval:
+                    run_eval(f"ep{e+1}_step{i+1}", full_diag=False)
 
         scheduler.step()
         ep_res = run_eval(f"ep{e+1}_end", full_diag=(e == args.max_epoch - 1))
-        if args.protocol == "origin" and (not args.no_origin_restore) and (e < args.max_epoch - 1) and best_state is not None:
+        should_restore = (
+            (args.protocol == "origin" and (not args.no_origin_restore))
+            or args.epoch_restore
+        )
+        if should_restore and (e < args.max_epoch - 1) and best_state is not None:
             model.load_state_dict(best_state, strict=True)
         ep_sec = time.time() - ep_t0
         alpha_val = float(model.clutter_canceller.alpha_innov.item()) if model.clutter_canceller is not None else 0.0
+        dop_c = float(F.softplus(model.raw_dop_c).item()) if model.raw_dop_c is not None else 0.0
+        dop_a = float(F.softplus(model.raw_dop_a).item()) if model.raw_dop_a is not None else 0.0
         rec = {
             "epoch": e + 1,
             "auc1": ep_res["auc1"], "ap1": ep_res["ap1"],
@@ -472,13 +527,13 @@ def main():
             "primary": ep_res["primary"], "best_so_far": best_primary,
             "loss1": l1_sum / max(steps_done, 1), "loss2": l2_sum / max(steps_done, 1),
             "loss_cfar": lcfar_sum / max(steps_done, 1),
-            "alpha_innov": alpha_val, "ep_sec": ep_sec,
+            "alpha_innov": alpha_val, "beta_dop_c": dop_c, "beta_dop_a": dop_a, "ep_sec": ep_sec,
         }
         epoch_history.append(rec)
         print(f"[EP {e+1:02d}/{args.max_epoch:02d}] ({ep_sec:.1f}s) "
               f"AUC1={ep_res['auc1']:.2f} AP1={ep_res['ap1']:.2f} | "
               f"AUC2={ep_res['auc2']:.2f} AP2={ep_res['ap2']:.2f} | "
-              f"best={best_primary:.2f} | alpha={alpha_val:+.4f} | l_cfar={rec['loss_cfar']:.3f}", flush=True)
+              f"best={best_primary:.2f} | beta_d=({dop_c:.3f},{dop_a:.3f}) | l_cfar={rec['loss_cfar']:.3f}", flush=True)
 
     last_ckpt = os.path.join(run_dir, "last.pth")
     best_ckpt = os.path.join(run_dir, "best.pth")

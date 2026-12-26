@@ -512,6 +512,8 @@ class RadarCalibratedCFAR(torch.nn.Module):
         peak_tau: float = 0.0,
         snr_gate: float = -1e9,
         go_clutter: bool = False,
+        rcfar_mode: str = "and",
+        dop_beta: float = 0.5,
     ):
         super().__init__()
         self.momentum = float(momentum)
@@ -523,6 +525,8 @@ class RadarCalibratedCFAR(torch.nn.Module):
         self.peak_tau = float(peak_tau)
         self.snr_gate = float(snr_gate)
         self.go_clutter = bool(go_clutter)
+        self.rcfar_mode = str(rcfar_mode)
+        self.dop_beta = float(dop_beta)
 
         self.register_buffer("mu_c", torch.tensor(0.0))
         self.register_buffer("var_c", torch.tensor(1.0))
@@ -603,11 +607,18 @@ class RadarCalibratedCFAR(torch.nn.Module):
                     z_pos_ref = z_det
 
                 # Dual-Reference Radar-Coupled positive responsibility q^+ in (0, 1)
-                q_pos = (
-                    torch.sigmoid(2.0 * (z_pos_ref - self.z_thr))
-                    * torch.sigmoid(e_rad + 0.5)
-                    * anom_mask
-                )
+                if self.rcfar_mode == "soft_or":
+                    # Additive log-odds fusion: keeps slow semantic anomalies alive while waking transient motion peaks!
+                    z_eff = z_pos_ref + self.dop_beta * e_rad.clamp(-1.0, 4.0)
+                    q_pos = torch.sigmoid(2.0 * (z_eff - self.z_thr)) * anom_mask
+                elif self.rcfar_mode == "sem_only":
+                    q_pos = torch.sigmoid(2.0 * (z_pos_ref - self.z_thr)) * anom_mask
+                else:
+                    q_pos = (
+                        torch.sigmoid(2.0 * (z_pos_ref - self.z_thr))
+                        * torch.sigmoid(e_rad + 0.5)
+                        * anom_mask
+                    )
                 if self.dual_loc > -1e6:
                     q_pos = q_pos * torch.sigmoid(2.0 * (z_within - self.dual_loc))
                 if self.peak_tau > 0.0:
@@ -663,6 +674,7 @@ class RadarCalibratedCFAR(torch.nn.Module):
         trust_w: torch.Tensor,
         c_v: torch.Tensor,
         stats: dict = None,
+        z_dop: torch.Tensor = None,
     ):
         valid = (~padding_mask).to(dtype=torch.float32)  # [B, L]
         l1_clean = logits1.float().masked_fill(padding_mask.unsqueeze(-1), 0.0)
@@ -677,8 +689,12 @@ class RadarCalibratedCFAR(torch.nn.Module):
         if self.training:
             self._update_normal_ref(r_c, r_a, norm_mask)
 
-        # Drift-free physical Radar MTI relative energy: average of z_vel (idx 5) & z_mti5 (idx 6)
-        e_rad = (0.5 * (e_desc.detach().float()[..., 5] + e_desc.detach().float()[..., 6])).masked_fill(padding_mask, 0.0)
+        # Drift-free physical Radar MTI energy: use frozen train-normal log-Doppler SNR if supplied,
+        # otherwise fall back to legacy within-video relative e_desc.
+        if z_dop is not None:
+            e_rad = z_dop.detach().float().masked_fill(padding_mask, 0.0)
+        else:
+            e_rad = (0.5 * (e_desc.detach().float()[..., 5] + e_desc.detach().float()[..., 6])).masked_fill(padding_mask, 0.0)
         tw = trust_w.detach().float().masked_fill(padding_mask, 0.0)
         cv = c_v.detach().float().clamp(0.0, 1.0)
 

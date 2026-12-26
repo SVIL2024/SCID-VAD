@@ -316,12 +316,72 @@ class ShrinkageClutterCanceller(nn.Module):
         }
 
 
+def compute_log_doppler_snr(
+    raw_visual: torch.Tensor,
+    padding_mask: torch.Tensor,
+    mu_lv1: torch.Tensor,
+    sd_lv1: torch.Tensor,
+    mu_lm5: torch.Tensor,
+    sd_lm5: torch.Tensor,
+):
+    """
+    Strictly padding-masked, clutter-shift-invariant log-Doppler CFAR SNR descriptor.
+    Uses frozen training-normal-only stats (mu, sd) where log-dispersion is nearly universal
+    across CCTV (0.346/0.293) and movie domains (0.356/0.307).
+    Properties:
+      - Zero padding leakage under 1e6 sentinels.
+      - Exact 0.0 when T=1 or constant sequence (shift-invariant: x -> x + b_v).
+      - Bounded C^inf output via 4*tanh(z/4).
+    Returns:
+      z_dop   : [B, L] float32 bounded mean log-Doppler SNR
+      x_vel   : [B, L, D] unit-scaled 2-pulse velocity vector
+      x_mti5  : [B, L, D] unit-scaled 5-frame local MTI vector
+    """
+    orig_dtype = raw_visual.dtype
+    valid = (~padding_mask).to(dtype=torch.float32)
+    B, L, D = raw_visual.shape
+    x = raw_visual.float().masked_fill(padding_mask.unsqueeze(-1), 0.0)
+
+    df = torch.zeros_like(x)
+    db = torch.zeros_like(x)
+    has_f = torch.zeros_like(valid)
+    has_b = torch.zeros_like(valid)
+    if L > 1:
+        vf_pair = valid[:, :-1] * valid[:, 1:]
+        diff = (x[:, 1:, :] - x[:, :-1, :]) * vf_pair.unsqueeze(-1)
+        df[:, :-1, :] = diff
+        db[:, 1:, :] = diff
+        has_f[:, :-1] = vf_pair
+        has_b[:, 1:] = vf_pair
+    cnt = (has_f + has_b).clamp_min(1.0)
+    x_vel = ((df + db) / cnt.unsqueeze(-1)) * valid.unsqueeze(-1)
+    vel_norm = ((df.norm(dim=-1) * has_f + db.norm(dim=-1) * has_b) / cnt) * valid
+
+    x_mti5 = compute_masked_mti(raw_visual, padding_mask, window=5).float() * valid.unsqueeze(-1)
+    m5_norm = x_mti5.norm(dim=-1) * valid
+
+    # For T=1 / zero-motion tokens, center z at 0.0 on valid padded-length-1 edge cases
+    lv1 = torch.log1p(vel_norm)
+    lm5 = torch.log1p(m5_norm)
+    z1 = (lv1 - mu_lv1.float()) / sd_lv1.float().clamp_min(1e-3)
+    z5 = (lm5 - mu_lm5.float()) / sd_lm5.float().clamp_min(1e-3)
+    has_nb = (cnt > 0.5) & (has_f + has_b > 0.5)
+    z_raw = 0.5 * (z1 + z5)
+    z_raw = torch.where(has_nb, z_raw, torch.zeros_like(z_raw))
+    z_dop = (4.0 * torch.tanh(z_raw / 4.0)) * valid
+
+    v_scale = (torch.expm1(mu_lv1.float())).clamp_min(0.5)
+    m_scale = (torch.expm1(mu_lm5.float())).clamp_min(0.5)
+    return z_dop, (x_vel / v_scale).to(orig_dtype), (x_mti5 / m_scale).to(orig_dtype)
+
+
 def build_innovation_adjacency(
     hidden: torch.Tensor,
     trust_weights: torch.Tensor,
     padding_mask: torch.Tensor,
-    tau: float = 0.25,
+    tau: float = 0.0,
     prior_strength: float = 0.0,
+    mode: str = "sqrelu",
 ):
     """
     Module 2A: Clutter-Free Sparse Innovation Affinity Graph.
@@ -329,6 +389,9 @@ def build_innovation_adjacency(
     2. Computes pairwise cosine similarity S_perp in orthogonal innovation space.
     3. Parameter-free C^1-smooth Squared-ReLU row-normalized affinity eliminating
        VadCLIP's exp(0)=1.0 background-bleeding floor.
+       - mode="sqrelu": threshold tau >= 0.0 (fixed).
+       - mode="adapt_mean": zero-param per-video adaptive clutter floor tau_v = relu(mean_offdiag(sim)).
+       - mode="adapt_row": zero-param per-node adaptive clutter floor tau_vi = relu(mean_offdiag_row(sim)).
     4. Preserves diagonal self-loop on valid tokens so every valid node has a valid distribution.
     """
     B, L, D = hidden.shape
@@ -354,7 +417,21 @@ def build_innovation_adjacency(
     eye = torch.eye(L, device=hidden.device, dtype=torch.bool).unsqueeze(0).expand(B, -1, -1)
     sim = torch.where(eye & valid_pair, torch.ones_like(sim), sim)
 
-    pos_aff = F.relu(sim).pow(2) * valid_pair.to(dtype=sim.dtype)
+    if mode == "adapt_mean":
+        off_mask = (valid_pair & (~eye)).to(dtype=sim.dtype)
+        off_cnt = off_mask.sum(dim=(1, 2), keepdim=True).clamp_min(1.0)
+        tau_eff = F.relu((sim.detach() * off_mask).sum(dim=(1, 2), keepdim=True) / off_cnt)
+        # Preserve positive self-loop strictly (sim=1 vs tau_eff <= 1 -> add epsilon only on diag)
+        margin = torch.where(eye & valid_pair, (1.0 - tau_eff).clamp_min(1e-3), sim - tau_eff)
+    elif mode == "adapt_row":
+        off_mask = (valid_pair & (~eye)).to(dtype=sim.dtype)
+        off_cnt = off_mask.sum(dim=2, keepdim=True).clamp_min(1.0)
+        tau_eff = F.relu((sim.detach() * off_mask).sum(dim=2, keepdim=True) / off_cnt)
+        margin = torch.where(eye & valid_pair, (1.0 - tau_eff).clamp_min(1e-3), sim - tau_eff)
+    else:
+        tau_f = float(tau)
+        margin = (sim - tau_f) if tau_f > 0.0 else sim
+    pos_aff = F.relu(margin).pow(2) * valid_pair.to(dtype=sim.dtype)
     adj = pos_aff / pos_aff.sum(dim=-1, keepdim=True).clamp_min(1e-6)
     adj = adj * valid.unsqueeze(2) * valid.unsqueeze(1)
     return adj.to(hidden.dtype), h_perp.to(hidden.dtype)

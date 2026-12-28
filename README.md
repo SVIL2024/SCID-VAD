@@ -9,7 +9,6 @@
 <sup>1</sup>Bohai University &nbsp;&nbsp; <sup>2</sup>Minzu University of China  
 *Submitted to IEEE Transactions on Circuits and Systems for Video Technology (TCSVT)*
 
-[![Status](https://img.shields.io/badge/Status-Under%20Review%20(TCSVT)-blue)](#citation)
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11-3776AB?logo=python&logoColor=white)](#installation)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.6%20%7C%20CUDA%2012.4-EE4C2C?logo=pytorch&logoColor=white)](#installation)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)

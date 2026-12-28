@@ -23,12 +23,6 @@
 
 ---
 
-## News
-
-- **[2026-12]** Code, evaluation scripts, pre-trained best checkpoints, and paper submission prepared for *IEEE TCSVT*.
-
----
-
 ## Highlights
 
 - **Tiny Overhead:** Only **+1,028 active parameters** over the matched VadCLIP baseline; no extra backbone or optical flow.

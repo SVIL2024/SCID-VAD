@@ -1,6 +1,6 @@
 """Export compact real-data bundles from win10-3090ti for publication figures (0 fake curves!)."""
 import os, sys, numpy as np, pandas as pd, torch, torch.nn.functional as F
-ROOT = r"E:\kak\EDSS\SCID-VAD"
+ROOT = os.environ.get("SCID_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 os.chdir(ROOT)
 from model import CLIPVAD
@@ -8,7 +8,7 @@ from utils.dataset import UCFDataset, XDDataset
 from utils.tools import get_batch_mask, get_prompt_text
 from utils.clutter_cancellation import compute_log_doppler_snr
 
-CACHE = r"E:\kak\EDSS\.cache\packed_features"
+CACHE = os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features")
 OUT_DIR = os.path.join(ROOT, "artifacts", "final_5d_v2")
 os.makedirs(OUT_DIR, exist_ok=True)
 

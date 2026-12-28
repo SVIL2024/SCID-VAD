@@ -173,7 +173,7 @@ def build_normal_prior(csv_path: str, cache_root: str, split_name: str, norm_lab
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--cache-dir", default=r"E:\kak\EDSS\.cache\packed_features")
+    p.add_argument("--cache-dir", default=os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"))
     p.add_argument("--clip-dim", type=int, default=256)
     p.add_argument("--workers", type=int, default=16)
     args = p.parse_args()

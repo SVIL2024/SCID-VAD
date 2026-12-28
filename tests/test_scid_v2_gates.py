@@ -65,8 +65,8 @@ def test_v2_doppler_head_monotonicity_and_rng_isolation():
                  scid_doppler_head="gated", scid_local_mti_rank=64)
     perm1 = torch.randperm(100)
     assert torch.equal(perm0, perm1)
-    m1.load_doppler_prior(r"E:\kak\EDSS\.cache\packed_features\xd_doppler_prior.pt")
-    m1.load_normal_prior(r"E:\kak\EDSS\.cache\packed_features\xd_normal_prior.pt")
+    m1.load_doppler_prior(os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "xd_doppler_prior.pt"))
+    m1.load_normal_prior(os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "xd_normal_prior.pt"))
 
     # Verify strict positive monotonicity of Doppler head (zero sign-flip!)
     m1.eval()

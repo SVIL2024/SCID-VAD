@@ -46,12 +46,12 @@ def sha256_file(path: str) -> str:
 def build_model(ds: str, is_scid: bool, device: str):
     if ds == "ucf":
         cfg = dict(num_class=14, visual_layers=2, attn_window=8,
-                   prior=r"E:\kak\EDSS\.cache\packed_features\ucf_normal_prior.pt",
-                   dprior=r"E:\kak\EDSS\.cache\packed_features\ucf_doppler_prior.pt")
+                   prior=os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "ucf_normal_prior.pt"),
+                   dprior=os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "ucf_doppler_prior.pt"))
     else:
         cfg = dict(num_class=7, visual_layers=1, attn_window=64,
-                   prior=r"E:\kak\EDSS\.cache\packed_features\xd_normal_prior.pt",
-                   dprior=r"E:\kak\EDSS\.cache\packed_features\xd_doppler_prior.pt")
+                   prior=os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "xd_normal_prior.pt"),
+                   dprior=os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "xd_doppler_prior.pt"))
     model = CLIPVAD(
         num_class=cfg["num_class"], embed_dim=512, visual_length=256, visual_width=512,
         visual_head=1, visual_layers=cfg["visual_layers"], attn_window=cfg["attn_window"],

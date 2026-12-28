@@ -5,8 +5,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-CACHE = r"E:\kak\EDSS\.cache\packed_features"
-ROOT = r"E:\kak\EDSS\SCID-VAD"
+CACHE = os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features")
+ROOT = os.environ.get("SCID_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def compute_one(ds_name: str, split: str, csv_rel: str, normal_label: str, out_name: str):
     df = pd.read_csv(os.path.join(ROOT, csv_rel))

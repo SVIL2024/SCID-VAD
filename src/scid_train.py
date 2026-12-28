@@ -102,7 +102,7 @@ def build_parser():
     p.add_argument("--seed", default=234, type=int)
     p.add_argument("--max-epoch", default=10, type=int)
     p.add_argument("--out-dir", default="artifacts/plan_a_scid", type=str)
-    p.add_argument("--prior-dir", default=r"E:\kak\EDSS\.cache\packed_features", type=str)
+    p.add_argument("--prior-dir", default=os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), type=str)
     p.add_argument("--max-steps-per-epoch", default=0, type=int, help=">0 for smoke tests only")
     p.add_argument("--eval-cadence", default=0, type=int,
                    help="0 = dataset standard (UCF every 10 steps + epoch end; XD epoch end)")

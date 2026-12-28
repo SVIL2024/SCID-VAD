@@ -43,7 +43,7 @@ def test_gate1_baseline_exact_invariance():
     assert m_base.clutter_canceller is None
     assert not any("clutter_canceller" in k for k in m_base.state_dict().keys())
 
-    xd_ckpt = r"E:\kak\EDSS\datasets\vadclip\model_xd.pth"
+    xd_ckpt = os.path.join(os.environ.get("SCID_REF_CKPT_DIR", r"E:\kak\EDSS\datasets\vadclip"), "model_xd.pth")
     if os.path.isfile(xd_ckpt):
         sd = torch.load(xd_ckpt, map_location=DEVICE, weights_only=False)
         m_base.load_state_dict(sd, strict=True)
@@ -171,8 +171,8 @@ def test_gate2_synthetic_clutter_cancellation_and_anti_self_cancellation():
 # ==================== GATE 3: Official Pretrained Baseline Exact Regression ====================
 def test_gate3_official_baseline_regression():
     """Packed cache + unmodified official test() reproduces official UCF 88.06% / XD 84.63%."""
-    ucf_ckpt = r"E:\kak\EDSS\datasets\vadclip\model_ucf.pth"
-    xd_ckpt = r"E:\kak\EDSS\datasets\vadclip\model_xd.pth"
+    ucf_ckpt = os.path.join(os.environ.get("SCID_REF_CKPT_DIR", r"E:\kak\EDSS\datasets\vadclip"), "model_ucf.pth")
+    xd_ckpt = os.path.join(os.environ.get("SCID_REF_CKPT_DIR", r"E:\kak\EDSS\datasets\vadclip"), "model_xd.pth")
     if not (os.path.isfile(ucf_ckpt) and os.path.isfile(xd_ckpt)):
         pytest.skip("Official checkpoints not present")
 
@@ -250,7 +250,7 @@ import ucf_test
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 ucf_map = {{'Normal':'Normal','Abuse':'Abuse','Arrest':'Arrest','Arson':'Arson','Assault':'Assault','Burglary':'Burglary','Explosion':'Explosion','Fighting':'Fighting','RoadAccidents':'RoadAccidents','Robbery':'Robbery','Shooting':'Shooting','Shoplifting':'Shoplifting','Stealing':'Stealing','Vandalism':'Vandalism'}}
 m = CLIPVAD(14, 512, 256, 512, 1, 2, 8, 10, 10, device, scid_clutter=True, scid_innov_graph=True, scid_asym_prompt='dual').to(device)
-m.load_normal_prior(r'E:\\kak\\EDSS\\.cache\\packed_features\\ucf_normal_prior.pt')
+m.load_normal_prior(os.path.join(os.environ.get('SCID_PACKED_CACHE_DIR', r'E:\kak\EDSS\.cache\packed_features'), 'ucf_normal_prior.pt'))
 m.load_state_dict(torch.load(r'{ckpt}', map_location=device, weights_only=False), strict=True)
 ds = UCFDataset(256, 'list/ucf_CLIP_rgbtest.csv', True, ucf_map)
 dl = DataLoader(ds, batch_size=1, shuffle=False)
@@ -290,7 +290,7 @@ def test_gate1_round5_mti_and_do_clutter():
 
     # 2. Energy-preserving Low-Rank M1+MTI: exact 0.0 perturbation at step 0
     cc_ep = ShrinkageClutterCanceller(D, prior_strength=8.0, adapter_rank=64, energy_preserve=True, use_mti=True)
-    cc_ep.load_prior(r"E:\kak\EDSS\.cache\packed_features\xd_normal_prior.pt")
+    cc_ep.load_prior(os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "xd_normal_prior.pt"))
     x_clean = x.masked_fill(pm.unsqueeze(-1), 0.0)
     out_ep = cc_ep(x_clean, pm)
     assert (out_ep["x_fused"] - x_clean).abs().max().item() < 1e-6, "Zero-init energy-preserving M1 must be exact identity at step 0!"
@@ -321,7 +321,7 @@ def test_gate1_round6_cd_prompt_invariants():
         m = CLIPVAD(7, 512, L, 512, 1, 1, 8, 10, 10, "cpu",
                     scid_clutter=True, scid_energy_preserve=True, scid_mti=True,
                     scid_innov_graph=True, scid_vattn_mode=vmode, scid_zero_mlp1=True)
-        m.load_normal_prior(r"E:\kak\EDSS\.cache\packed_features\xd_normal_prior.pt")
+        m.load_normal_prior(os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "xd_normal_prior.pt"))
         m.eval()
         with torch.no_grad():
             tf_c, l1_c, l2_c = m(x_clean, pm, prompts, lengths)
@@ -407,7 +407,7 @@ def test_gate1_plan_a_v2_origin_and_bicfar():
 
     # Verify origin_backbone=True loads official model_xd.pth strictly with 0 missing/unexpected keys
     m_orig = CLIPVAD(7, 512, 256, 512, 1, 1, 64, 10, 10, "cpu", origin_backbone=True)
-    sd = torch.load(r"E:\kak\EDSS\VadCLIP-ebh\artifacts\origin_ablation_v1\runs\xd\origin\seed_234\best.pt", map_location="cpu", weights_only=False)
+    sd = torch.load(os.environ.get("SCID_EBH_REF_CKPT", r"E:\kak\EDSS\VadCLIP-ebh\artifacts\origin_ablation_v1\runs\xd\origin\seed_234\best.pt"), map_location="cpu", weights_only=False)
     res = m_orig.load_state_dict(sd, strict=False)
     assert all(k.startswith("clipmodel.") for k in res.missing_keys)
     assert len(res.unexpected_keys) == 0
@@ -442,7 +442,7 @@ def test_gate1_radar_pulse_and_dyngate():
     m_base = CLIPVAD(7, 512, L, 512, 1, 1, 8, 10, 10, "cpu", origin_backbone=True)
     m_new = CLIPVAD(7, 512, L, 512, 1, 1, 8, 10, 10, "cpu", origin_backbone=True, scid_pulse_rank=64, scid_dyngate=True)
     m_new.load_state_dict(m_base.state_dict(), strict=False)
-    m_new.load_normal_prior(r"E:\kak\EDSS\.cache\packed_features\xd_normal_prior.pt")
+    m_new.load_normal_prior(os.path.join(os.environ.get("SCID_PACKED_CACHE_DIR", r"E:\kak\EDSS\.cache\packed_features"), "xd_normal_prior.pt"))
     m_base.eval(); m_new.eval()
     with torch.no_grad():
         _, l1_b, l2_b = m_base(x_c, pm, prompts, lengths)

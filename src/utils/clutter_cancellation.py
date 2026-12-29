@@ -405,10 +405,13 @@ def build_innovation_adjacency(
     denom = w_eff.sum(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1e-6)
     b_h = (w_eff.unsqueeze(-1) * h).sum(dim=1, keepdim=True) / denom  # [B, 1, D]
 
-    b_norm = b_h.norm(dim=-1, keepdim=True)
-    u_h = (b_h / b_norm.clamp_min(1e-6)) * (b_norm > 1e-6).to(dtype=torch.float32)
-    delta = (h - b_h) * valid.unsqueeze(-1)
-    h_perp = (delta - (delta * u_h).sum(dim=-1, keepdim=True) * u_h) * valid.unsqueeze(-1)
+    if mode == "noproj_adapt_sqrelu":
+        h_perp = h
+    else:
+        b_norm = b_h.norm(dim=-1, keepdim=True)
+        u_h = (b_h / b_norm.clamp_min(1e-6)) * (b_norm > 1e-6).to(dtype=torch.float32)
+        delta = (h - b_h) * valid.unsqueeze(-1)
+        h_perp = (delta - (delta * u_h).sum(dim=-1, keepdim=True) * u_h) * valid.unsqueeze(-1)
 
     h_unit = F.normalize(h_perp, dim=-1, eps=1e-6)
     sim = torch.bmm(h_unit, h_unit.transpose(1, 2))  # [B, L, L] in [-1, 1]
@@ -417,7 +420,13 @@ def build_innovation_adjacency(
     eye = torch.eye(L, device=hidden.device, dtype=torch.bool).unsqueeze(0).expand(B, -1, -1)
     sim = torch.where(eye & valid_pair, torch.ones_like(sim), sim)
 
-    if mode == "adapt_mean":
+    if mode == "proj_softmax":
+        tau_sm = float(tau) if float(tau) > 0.0 else 0.7
+        th = F.threshold(sim, tau_sm, 0.0)
+        logits_sm = th.masked_fill(~valid_pair, -1e9)
+        adj = F.softmax(logits_sm, dim=-1) * valid.unsqueeze(2) * valid.unsqueeze(1)
+        return adj.to(hidden.dtype), h_perp.to(hidden.dtype)
+    if mode in ("adapt_mean", "noproj_adapt_sqrelu"):
         off_mask = (valid_pair & (~eye)).to(dtype=sim.dtype)
         off_cnt = off_mask.sum(dim=(1, 2), keepdim=True).clamp_min(1.0)
         tau_eff = F.relu((sim.detach() * off_mask).sum(dim=(1, 2), keepdim=True) / off_cnt)

@@ -89,7 +89,8 @@ class CLIPVAD(nn.Module):
                  scid_dyngate: bool = False,
                  scid_graph_mode: str = "sqrelu",
                  scid_doppler_head: str = "off",
-                 scid_local_mti_rank: int = 0):
+                 scid_local_mti_rank: int = 0,
+                 scid_force_prior: bool = False):
         super().__init__()
 
         self.num_class = num_class
@@ -117,6 +118,7 @@ class CLIPVAD(nn.Module):
         self.scid_graph_mode = str(scid_graph_mode)
         self.scid_doppler_head = str(scid_doppler_head)
         self.scid_local_mti_rank = int(scid_local_mti_rank)
+        self.scid_force_prior = bool(scid_force_prior)
         self.last_aux = {}
 
         self.temporal = Transformer(
@@ -169,6 +171,7 @@ class CLIPVAD(nn.Module):
             or (self.scid_vattn_mode == "declutter_gated")
             or (self.scid_pulse_rank > 0)
             or self.scid_dyngate
+            or self.scid_force_prior
         )
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(202601)

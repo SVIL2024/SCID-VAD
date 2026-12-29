@@ -158,10 +158,14 @@ def build_parser():
     p.add_argument("--rcfar-peak-tau", default=0.0, type=float, help=">0 enables Peak-Anchored Proximity decay exp(-(z_max-z)/tau)")
     p.add_argument("--rcfar-snr-gate", default=-1e9, type=float, help=">=-10 enables zero-manual-warmup SNR self-gate sigmoid(mean(z_max) - snr_gate)")
     p.add_argument("--rcfar-go-clutter", action="store_true", help="Enable Clutter-Map Greatest-Of CFAR (GO-CFAR) reference floor mu_ref(v)")
-    p.add_argument("--scid-graph-mode", default="sqrelu", choices=["sqrelu", "adapt_mean", "adapt_row"])
+    p.add_argument("--scid-graph-mode", default="sqrelu", choices=["sqrelu", "adapt_mean", "adapt_row", "proj_softmax", "noproj_adapt_sqrelu"])
     p.add_argument("--scid-doppler-head", default="off", choices=["off", "scalar", "gated"])
     p.add_argument("--scid-local-mti-rank", default=0, type=int, help=">0 enables local clutter-immune 2-pulse+MTI5 residual adapter")
-    p.add_argument("--rcfar-mode", default="and", choices=["and", "soft_or", "sem_only"])
+    p.add_argument("--scid-force-prior", action="store_true", help="Keep clutter_canceller initialized even when scid_innov_graph=False (for strict isolated w/o M2 ablation)")
+    p.add_argument("--no-eval-during-train", action="store_true", help="Strict test-free Fixed-Epoch protocol: 0 test_loader reads and 0 best_state restores during training")
+    p.add_argument("--save-light-ckpt", action="store_true", help="Save checkpoints without frozen clipmodel.* weights (~92% smaller)")
+    p.add_argument("--save-ep-light-ckpts", action="store_true", help="Save per-epoch lightweight checkpoints (epXX_light.pth) for offline trajectory audit")
+    p.add_argument("--rcfar-mode", default="and", choices=["and", "soft_or", "sem_only", "no_motion"])
     p.add_argument("--rcfar-dop-beta", default=0.5, type=float)
     p.add_argument("--rcfar-use-zdop", action="store_true", help="Pass frozen train-normal log-Doppler SNR into R-CFAR")
     p.add_argument("--dop-lr", default=1e-2, type=float, help="LR for raw_dop_* calibration scalars (default 1e-2)")
@@ -250,6 +254,7 @@ def main():
         scid_graph_mode=args.scid_graph_mode,
         scid_doppler_head=args.scid_doppler_head,
         scid_local_mti_rank=args.scid_local_mti_rank,
+        scid_force_prior=args.scid_force_prior,
     ).to(device)
 
     if model._uses_doppler:
@@ -499,7 +504,7 @@ def main():
             lcfar_sum += float(loss_cfar.item())
             steps_done += 1
 
-            if cfg["eval_every"] > 0:
+            if (not args.no_eval_during_train) and cfg["eval_every"] > 0:
                 do_eval = (
                     (i % cfg["eval_every"] == 0 and i != 0)
                     if args.eval_step_style == "orig"
@@ -509,13 +514,21 @@ def main():
                     run_eval(f"ep{e+1}_step{i+1}", full_diag=False)
 
         scheduler.step()
-        ep_res = run_eval(f"ep{e+1}_end", full_diag=(e == args.max_epoch - 1))
-        should_restore = (
-            (args.protocol == "origin" and (not args.no_origin_restore))
-            or args.epoch_restore
-        )
-        if should_restore and (e < args.max_epoch - 1) and best_state is not None:
-            model.load_state_dict(best_state, strict=True)
+        if args.save_ep_light_ckpts:
+            ep_dir = os.path.join(run_dir, "ep_ckpts")
+            os.makedirs(ep_dir, exist_ok=True)
+            ep_sd = {k: v.detach().cpu() for k, v in model.state_dict().items() if not k.startswith("clipmodel.")}
+            torch.save(ep_sd, os.path.join(ep_dir, f"ep{e+1:02d}_light.pth"))
+        if args.no_eval_during_train:
+            ep_res = {"auc1": 0.0, "ap1": 0.0, "auc2": 0.0, "ap2": 0.0, "primary": 0.0}
+        else:
+            ep_res = run_eval(f"ep{e+1}_end", full_diag=(e == args.max_epoch - 1))
+            should_restore = (
+                (args.protocol == "origin" and (not args.no_origin_restore))
+                or args.epoch_restore
+            )
+            if should_restore and (e < args.max_epoch - 1) and best_state is not None:
+                model.load_state_dict(best_state, strict=True)
         ep_sec = time.time() - ep_t0
         alpha_val = float(model.clutter_canceller.alpha_innov.item()) if model.clutter_canceller is not None else 0.0
         dop_c = float(F.softplus(model.raw_dop_c).item()) if model.raw_dop_c is not None else 0.0
@@ -535,22 +548,32 @@ def main():
               f"AUC2={ep_res['auc2']:.2f} AP2={ep_res['ap2']:.2f} | "
               f"best={best_primary:.2f} | beta_d=({dop_c:.3f},{dop_a:.3f}) | l_cfar={rec['loss_cfar']:.3f}", flush=True)
 
-    last_ckpt = os.path.join(run_dir, "last.pth")
-    best_ckpt = os.path.join(run_dir, "best.pth")
-    torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, last_ckpt)
+    def _save_sd(sd_obj, path_out):
+        if args.save_light_ckpt:
+            sd_obj = {k: v for k, v in sd_obj.items() if not k.startswith("clipmodel.")}
+        torch.save(sd_obj, path_out)
+
+    last_ckpt = os.path.join(run_dir, "last_light.pth" if args.save_light_ckpt else "last.pth")
+    best_ckpt = os.path.join(run_dir, "best_light.pth" if args.save_light_ckpt else "best.pth")
+    last_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    _save_sd(last_sd, last_ckpt)
     last_full = evaluate_full(
         model, test_loader, 256, prompt_text, gt, gtsegments, gtlabels, device,
         dataset=args.dataset, compute_dmap=True, compute_diagnostics=True,
         save_npz_path=os.path.join(run_dir, "last_scores.npz"),
     )
 
-    model.load_state_dict(best_state)
-    torch.save(best_state, best_ckpt)
-    best_full = evaluate_full(
-        model, test_loader, 256, prompt_text, gt, gtsegments, gtlabels, device,
-        dataset=args.dataset, compute_dmap=True, compute_diagnostics=True,
-        save_npz_path=os.path.join(run_dir, "best_scores.npz"),
-    )
+    if args.no_eval_during_train:
+        best_full = last_full
+        _save_sd(last_sd, best_ckpt)
+    else:
+        model.load_state_dict(best_state)
+        _save_sd(best_state, best_ckpt)
+        best_full = evaluate_full(
+            model, test_loader, 256, prompt_text, gt, gtsegments, gtlabels, device,
+            dataset=args.dataset, compute_dmap=True, compute_diagnostics=True,
+            save_npz_path=os.path.join(run_dir, "best_scores.npz"),
+        )
 
     half_idx = max(0, len(epoch_history) // 2)
     second_half_mean = float(np.mean([r["primary"] for r in epoch_history[half_idx:]]))

@@ -611,7 +611,7 @@ class RadarCalibratedCFAR(torch.nn.Module):
                     # Additive log-odds fusion: keeps slow semantic anomalies alive while waking transient motion peaks!
                     z_eff = z_pos_ref + self.dop_beta * e_rad.clamp(-1.0, 4.0)
                     q_pos = torch.sigmoid(2.0 * (z_eff - self.z_thr)) * anom_mask
-                elif self.rcfar_mode == "sem_only":
+                elif self.rcfar_mode in ("sem_only", "no_motion"):
                     q_pos = torch.sigmoid(2.0 * (z_pos_ref - self.z_thr)) * anom_mask
                 else:
                     q_pos = (
@@ -626,14 +626,23 @@ class RadarCalibratedCFAR(torch.nn.Module):
                     # Automatically tightens effective budget on sparse UCF (~11-17%) while preserving dense XD (~19-29%)!
                     z_max = z_det.masked_fill(valid < 0.5, -1e9).max(dim=1, keepdim=True).values
                     q_pos = q_pos * torch.exp(-(z_max - z_det).clamp_min(0.0) / self.peak_tau)
-                q_neg = (
-                    c_v.unsqueeze(1)
-                    * (trust_w.clamp(0.0, 1.0) ** 2)
-                    * torch.sigmoid(-e_rad - 0.5)
-                    * torch.sigmoid(-z_within - 0.5)
-                    * (1.0 - q_pos)
-                    * anom_mask
-                )
+                if self.rcfar_mode == "no_motion":
+                    q_neg = (
+                        c_v.unsqueeze(1)
+                        * (trust_w.clamp(0.0, 1.0) ** 2)
+                        * torch.sigmoid(-z_within - 0.5)
+                        * (1.0 - q_pos)
+                        * anom_mask
+                    )
+                else:
+                    q_neg = (
+                        c_v.unsqueeze(1)
+                        * (trust_w.clamp(0.0, 1.0) ** 2)
+                        * torch.sigmoid(-e_rad - 0.5)
+                        * torch.sigmoid(-z_within - 0.5)
+                        * (1.0 - q_pos)
+                        * anom_mask
+                    )
 
             # Soft-weighted positive BCE: F.softplus(-r) == BCE_with_logits(r, 1)
             if self.pos_weight > 0.0 and float(q_pos.sum().item()) > 1e-4:
@@ -691,7 +700,9 @@ class RadarCalibratedCFAR(torch.nn.Module):
 
         # Drift-free physical Radar MTI energy: use frozen train-normal log-Doppler SNR if supplied,
         # otherwise fall back to legacy within-video relative e_desc.
-        if z_dop is not None:
+        if self.rcfar_mode == "no_motion":
+            e_rad = None
+        elif z_dop is not None:
             e_rad = z_dop.detach().float().masked_fill(padding_mask, 0.0)
         else:
             e_rad = (0.5 * (e_desc.detach().float()[..., 5] + e_desc.detach().float()[..., 6])).masked_fill(padding_mask, 0.0)

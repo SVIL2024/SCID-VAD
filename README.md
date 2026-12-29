@@ -40,7 +40,7 @@ Official PyTorch implementation of **SCID-VAD** (*Shrinkage Clutter-Cancelled In
 
 ### In-Domain Performance
 
-| Dataset | Model | AUC (%) | AP (%) | W-AUC (%) | Short-AUC (%) | Bleeding (%) ↓ | Params |
+| Dataset | Model | AUC (%) | AP (%) | W-AUC (%) | LO-AUC (%) | Bleeding (%) ↓ | Params |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | UCF-Crime | Baseline | 87.89 | 30.97 | 68.45 | 60.79 | 76.6 | 12,642,306 |
 | UCF-Crime | **SCID-VAD** | **88.65** | **34.98** | **71.80** | **67.84** | **38.4** | 12,643,334 (+1,028) |
